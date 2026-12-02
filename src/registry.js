@@ -42,7 +42,7 @@ export async function syncCommands(tg, db) {
       pluginCmds.push({ command, description: `${description} · ${p.name}`.slice(0, 256) });
     }
   }
-  const group = ['menu', 'profile', 'top', 'plugins']
+  const group = ['menu', 'profile', 'top', 'give', 'vote_off', 'plugins']
     .map((c) => ({ command: c, description: CORE_COMMANDS[c] }))
     .concat(pluginCmds).slice(0, 100);
   const priv = ['start'] // в личке всё на кнопках, в меню «/» — только вход и команды плагинов

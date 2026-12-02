@@ -807,10 +807,11 @@ const groupCommands = (calls) => calls.find((c) => c.method === 'setMyCommands' 
 const opLines = (text) => text.split('\n').filter((l) => l.startsWith('<code>'));
 const now = () => Math.floor(Date.now() / 1000);
 
-await test('меню «/» в группе: menu, profile, top, plugins, затем команды плагинов; в личке — только start', async () => {
+await test('меню «/» в группе: menu, profile, top, give, vote_off, plugins, затем команды плагинов; в личке — только start', async () => {
   const c = await press(users.alice, dm(users.alice), 'core:pub:1:1'); // любое действие, вызывающее syncCommands
   const g = groupCommands(c);
-  assert.deepEqual(g.slice(0, 4).map((x) => x.command), ['menu', 'profile', 'top', 'plugins']);
+  assert.deepEqual(g.slice(0, 6).map((x) => x.command), ['menu', 'profile', 'top', 'give', 'vote_off', 'plugins']);
+  assert.ok(g.some((x) => x.command === 'give') && g.some((x) => x.command === 'vote_off'));
   assert.ok(g.some((x) => x.command === 'vote'));
   const priv = c.find((x) => x.method === 'setMyCommands' && x.params.scope.type === 'all_private_chats').params.commands;
   assert.equal(priv[0].command, 'start');
@@ -1158,7 +1159,7 @@ await test('аварийно: подтверждение, выключает в�
     if (wasOn.includes(p.name)) assert.equal(p.disabled_reason, 'админ: аварийное выключение', p.name);
   }
   assert.deepEqual(after.filter((p) => wasOff.some(([n]) => n === p.name)).map((p) => [p.name, p.disabled_reason]), wasOff);
-  assert.deepEqual(groupCommands(c).map((x) => x.command), ['menu', 'profile', 'top', 'plugins']);
+  assert.deepEqual(groupCommands(c).map((x) => x.command), ['menu', 'profile', 'top', 'give', 'vote_off', 'plugins']);
   assert.equal(c.filter((x) => x.method === 'setMyCommands').length, 2); // синхронизация один раз
   assert.ok(c.some((x) => x.params.chat_id === users.alice.id && /аварийно/.test(x.params.text)));
   assert.equal((await send(users.bob, group, '/vote X')).length, 0);
