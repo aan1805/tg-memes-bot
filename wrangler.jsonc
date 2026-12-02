@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vizhu-memes-platform",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+
+  // Таймер плагинов (onTick): раз в 10 минут, см. src/ticks.js.
+  "triggers": { "crons": ["*/10 * * * *"] },
+
+  // Перед dev/deploy собираем стартовый набор для авторов плагинов.
+  "build": { "command": "node scripts/build-kit.mjs" },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "vizhu-memes",
+      "database_id": "11bddc09-e631-42ae-b810-b87d03973b44",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Вызов воркера самому себе: cron рассылает каждую пару «плагин × чат» отдельным
+  // вызовом POST /internal/tick (свой лимит CPU на запуск), см. src/ticks.js.
+  "services": [{ "binding": "SELF", "service": "vizhu-memes-platform" }]
+
+  // Секреты (не в этом файле и не в git!):
+  //   BOT_TOKEN       — токен бота от BotFather:  npx wrangler secret put BOT_TOKEN
+  //   WEBHOOK_SECRET  — случайная строка для проверки вебхука и внутренних вызовов
+  //   ADMIN_ID        — Telegram ID админа платформы (узнать: /whoami в личке с ботом)
+}

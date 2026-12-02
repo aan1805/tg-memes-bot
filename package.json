@@ -1,0 +1,20 @@
+{
+  "name": "vizhu-memes-platform",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node scripts/build-kit.mjs && node scripts/test-e2e.mjs",
+    "dev": "wrangler dev",
+    "deploy": "npm test && wrangler deploy",
+    "db:migrate": "wrangler d1 migrations apply vizhu-memes --remote",
+    "setup": "node scripts/setup-webhook.mjs"
+  },
+  "dependencies": {
+    "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
+    "grammy": "^1.48.0",
+    "quickjs-emscripten-core": "^0.32.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.170.0"
+  }
+}
