@@ -21,6 +21,7 @@ import { mskDay, PLUGIN_DAILY_BUDGET } from '../src/economy.js';
 import { KIT_FILES } from '../src/generated/kit.js';
 import { createDb } from '../src/db.js';
 import { handleUpdate } from '../src/router.js';
+import { forgetBotRights, MUTED_PERMISSIONS, STANDARD_MEMBER_PERMISSIONS } from '../src/permissions.js';
 
 // ---------- D1 поверх node:sqlite ----------
 function createD1() {
@@ -52,6 +53,17 @@ function createD1() {
 }
 
 // ---------- мок Telegram ----------
+// Состояние «чата» для опасных разрешений: права бота, админы чата, боты, кто сейчас замучен,
+// права чата по умолчанию (getChat).
+const BOT_ID = 4242;
+const tgChat = {
+  botStatus: 'administrator', botCanRestrict: true,
+  chatAdmins: new Set(), bots: new Set([BOT_ID]),
+  muted: new Map(),          // "chat:user" → until_date
+  chatPerms: { can_send_messages: true, can_send_photos: true, can_send_polls: false, can_invite_users: true, can_pin_messages: false },
+  getChatFails: false,
+  names: new Map(),
+};
 function createTg(files) {
   const calls = [];
   let msgId = 5000;
@@ -60,11 +72,29 @@ function createTg(files) {
     take() { return calls.splice(0); },
     async call(method, params = {}) {
       calls.push({ method, params });
-      if (method === 'getMe') return { username: 'vizhu_test_bot', can_read_all_group_messages: true };
+      if (method === 'getMe') return { id: BOT_ID, username: 'vizhu_test_bot', can_read_all_group_messages: true };
       if (['sendMessage', 'sendPhoto', 'sendAnimation', 'sendSticker'].includes(method)) return { message_id: ++msgId };
       if (method === 'getChatMember') {
+        const user = { id: params.user_id, is_bot: tgChat.bots.has(params.user_id), first_name: tgChat.names.get(params.user_id) ?? `u${params.user_id}` };
+        if (params.user_id === BOT_ID) {
+          return { status: tgChat.botStatus, can_restrict_members: tgChat.botCanRestrict, user };
+        }
         const inChat = members.has(params.user_id) && allowedForMembers.has(params.chat_id);
-        return { status: inChat ? 'member' : 'left' };
+        if (inChat && tgChat.chatAdmins.has(params.user_id)) return { status: 'administrator', user };
+        if (inChat && tgChat.muted.get(`${params.chat_id}:${params.user_id}`) > Date.now() / 1000) {
+          return { status: 'restricted', is_member: true, can_send_messages: false, user };
+        }
+        return { status: inChat ? 'member' : 'left', user };
+      }
+      if (method === 'getChat') {
+        if (tgChat.getChatFails) throw new TelegramError(method, 400, 'Bad Request: chat not found');
+        return { id: params.chat_id, type: 'supergroup', permissions: { ...tgChat.chatPerms } };
+      }
+      if (method === 'restrictChatMember') {
+        const key = `${params.chat_id}:${params.user_id}`;
+        if (params.permissions.can_send_messages === false) tgChat.muted.set(key, params.until_date ?? Infinity);
+        else tgChat.muted.delete(key);
+        return true;
       }
       return true;
     },
@@ -1187,7 +1217,8 @@ await test('все пути выключения идут через disablePlug
   }
   const lc = readFileSync('src/lifecycle.js', 'utf8');
   const body = lc.slice(lc.indexOf('export async function disablePlugin'), lc.indexOf('export async function enablePlugin'));
-  assert.ok(body.includes('// TODO(permissions): снять активные ограничения плагина (муты и т.п.)'));
+  assert.ok(!body.includes('TODO(permissions)'));
+  assert.ok(body.includes('await liftPluginRestrictions(app, plugin.id,'), 'disablePlugin снимает ограничения плагина');
   // каждый путь выключения в тестах выше обновлял меню команд; автоотключение — тоже
   const sp = await app.db.getPluginByName('bank');
   for (let i = 0; i < 3; i++) {
@@ -2323,6 +2354,549 @@ await test('ключи: deleteByKey удаляет своё сообщение �
   assert.equal(q('SELECT COUNT(*) AS n FROM plugin_messages WHERE plugin_id = ?', keyedId).n, 0);
 });
 
+// ---------- опасные разрешения: мут ----------
+const mp = {
+  mia: { id: 60, first_name: 'Мия' },   // инициатор (платит)
+  ned: { id: 61, first_name: 'Нед' },   // цель
+  ole: { id: 62, first_name: 'Оля' },   // цель
+  pit: { id: 63, first_name: 'Пит' },   // админ чата
+  rex: { id: 64, first_name: 'Рекс', is_bot: true },
+};
+for (const u of Object.values(mp)) { members.add(u.id); tgChat.names.set(u.id, u.first_name); }
+tgChat.names.set(users.bob.id, users.bob.first_name);
+tgChat.chatAdmins.add(mp.pit.id);
+tgChat.bots.add(mp.rex.id);
+// /cmd <цель> <минуты> [charge]: сначала мут, charge — только если мут принят
+const muteCode = (name, cmd, reason = 'тишина') => plugin(name, `onCommand(ctx){
+    const [t, m, c] = ctx.event.argv.map(Number);
+    const ok = ctx.mod.mute(t, m, '${reason}');
+    if (ok && c) ctx.coins.charge(c, 'мут');
+    ctx.state.n = (ctx.state.n || 0) + 1;
+    ctx.reply('mute=' + ok);
+  }`, `commands: { ${cmd}: 'мут' }, permissions: ['mute'],`);
+const restr = (id) => q('SELECT * FROM restrictions WHERE id = ?', id);
+const lastRestr = () => q('SELECT * FROM restrictions ORDER BY id DESC LIMIT 1');
+const restrCount = () => q('SELECT COUNT(*) AS n FROM restrictions').n;
+const restricts = (c) => c.filter((x) => x.method === 'restrictChatMember');
+const groupTexts = (c) => c.filter((x) => x.method === 'sendMessage' && x.params.chat_id === group.id).map((x) => x.params.text);
+const toAlice = (c) => c.filter((x) => x.method === 'sendMessage' && x.params.chat_id === users.alice.id).map((x) => x.params.text);
+const resetNotify = (id) => d1.sqlite.prepare('UPDATE plugins SET last_error_notify_at = 0 WHERE id = ?').run(id);
+let hushId;
+const hushState = () => JSON.parse(q('SELECT data FROM plugin_state WHERE plugin_id = ? AND chat_id = ?', hushId, group.id)?.data ?? '{}').n ?? 0;
+
+/** Мут через плагин (кулдауны «прошли»), проверяет, что мут наложен; возвращает строку журнала. */
+async function muteVia(cmd, target = mp.ned, minutes = 5) {
+  d1.sqlite.prepare('UPDATE restrictions SET created_at = created_at - 7200').run();
+  setBal(mp.mia.id, 1000);
+  const c = await send(mp.mia, group, `/${cmd} ${target.id} ${minutes} 60`);
+  assert.ok(restricts(c).some((x) => x.params.user_id === target.id && x.params.permissions.can_send_messages === false),
+    `мут наложен: ${texts(c).join(' | ')}`);
+  const row = lastRestr();
+  assert.equal(row.user_id, target.id);
+  return row;
+}
+/** Ограничение снято: права чата по умолчанию, lifted_at, сообщение в чат. */
+function assertLifted(c, row, pluginName, perms = tgChat.chatPerms) {
+  const r = restricts(c).find((x) => x.params.user_id === row.user_id && x.params.chat_id === row.chat_id);
+  assert.ok(r, 'restrictChatMember со снятием');
+  assert.deepEqual(r.params.permissions, perms);
+  assert.equal(r.params.use_independent_chat_permissions, true);
+  assert.equal(r.params.until_date, undefined);
+  assert.ok(restr(row.id).lifted_at, 'lifted_at');
+  if (pluginName) assert.ok(texts(c).includes(`🔊 Ограничения от плагина ${pluginName} сняты`), texts(c).join(' | '));
+  assert.equal(tgChat.muted.has(`${row.chat_id}:${row.user_id}`), false);
+}
+
+await test('разрешения: манифест — plugin.permissions проверяется', async () => {
+  const base = { name: 'pm', description: 'x', commands: { pm: 'x' }, handlers: ['onCommand'] };
+  assert.deepEqual(validateManifest(base).permissions, []);
+  assert.deepEqual(validateManifest({ ...base, permissions: [] }).permissions, []);
+  assert.deepEqual(validateManifest({ ...base, permissions: ['mute'] }).permissions, ['mute']);
+  for (const [perms, re] of [['mute', /массив разрешений/], [['kick'], /неизвестное разрешение «kick» \(известные: mute\)/],
+    [['mute', 'mute'], /указано дважды/], [[1], /неизвестное разрешение/], [{ mute: true }, /массив/]]) {
+    assert.throws(() => validateManifest({ ...base, permissions: perms }), (e) => e.kind === 'bad_manifest' && re.test(e.message), String(perms));
+  }
+  const c = await upload(users.alice, 'x.js', plugin('pm_bad', 'onCommand(ctx){}', "commands: { pmbad: 'x' }, permissions: ['ban'],"));
+  assert.match(texts(c)[0], /не прошёл проверку[\s\S]*неизвестное разрешение «ban»/);
+  const m = extractManifest(app.QuickJS, muteCode('pm_ok', 'pmok'));
+  assert.deepEqual(m.permissions, ['mute']);
+});
+
+const runMod = (body, { perms = true, handler = 'onCommand', type = 'command', econ = { balance: 500, budgetLeft: 200 }, pre = '' } = {}) =>
+  runPlugin(app.QuickJS, `${pre}const plugin = { name: 'm', description: 'm', commands: { m: 'm' }, ${perms ? "permissions: ['mute']," : ''}
+    onCommand(ctx) { ${body} }, onCallback(ctx) { ${body} }, onTick(ctx) { ${body} } };`, handler, {
+    type, chat: { id: -1, type: 'supergroup', title: 't' }, from: type === 'tick' ? null : { id: 1, name: 'A', username: null, isBot: false },
+    messageId: type === 'tick' ? null : 5, text: '', command: 'm', args: '', argv: [], replyTo: null, date: 1,
+  }, {}, LIMITS, econ);
+const runtimeErr = (fn, re) => assert.throws(fn, (e) => e instanceof PluginError && e.kind === 'runtime' && re.test(e.message));
+
+await test('разрешения: песочница — ctx.mod.mute(): проверки, false без разрешения/себе, 1 за вызов, charge ≥ 50, не в тике', async () => {
+  let r = runMod("ctx.reply(String(ctx.mod.mute(2, 5, ' шшш '))); ctx.coins.charge(50, 'x');");
+  assert.deepEqual(r.actions, [{ type: 'mute', userId: 2, minutes: 5, reason: 'шшш' },
+    { type: 'reply', text: 'true', html: false, buttons: null, replyTo: false, key: null }, { type: 'charge', amount: 50, reason: 'x' }]);
+  r = runMod("ctx.reply(String(ctx.mod.mute(2, 5)));", { perms: false });
+  assert.deepEqual(r.actions.map((a) => [a.type, a.text]), [['reply', 'false']]);
+  r = runMod("ctx.reply(String(ctx.mod.mute(1, 5)));");
+  assert.deepEqual(r.actions.map((a) => [a.type, a.text]), [['reply', 'false']], 'себя — false');
+  for (const m of [0, 11, 2.5, '5', null]) runtimeErr(() => runMod(`ctx.mod.mute(2, ${JSON.stringify(m)}); ctx.coins.charge(50, 'x');`), /minutes — целое число от 1 до 10/);
+  runtimeErr(() => runMod("ctx.mod.mute(-2, 5); ctx.coins.charge(50, 'x');"), /userId — положительное целое/);
+  runtimeErr(() => runMod(`ctx.mod.mute(2, 5, '${'я'.repeat(101)}'); ctx.coins.charge(50, 'x');`), /reason длиннее 100/);
+  runtimeErr(() => runMod("ctx.mod.mute(2, 5); ctx.mod.mute(3, 5); ctx.coins.charge(50, 'x');"), /не больше 1 мута за вызов/);
+  badOutput(() => runMod('ctx.mod.mute(2, 5);'), /mute требует charge ≥ 50 с инициатора в том же вызове/);
+  badOutput(() => runMod("ctx.mod.mute(2, 5); ctx.coins.charge(49, 'x');"), /mute требует charge ≥ 50 с инициатора в том же вызове \(списано: 49\)/);
+  r = runMod("ctx.mod.mute(2, 5); ctx.coins.charge(30, 'x'); ctx.coins.charge(20, 'y');");
+  assert.equal(r.actions.filter((a) => a.type === 'charge').length, 2, 'сумма charge ≥ 50 — ок');
+  badOutput(() => runMod("ctx.mod.mute(2, 5); ctx.coins.charge(50, 'x'); ctx.coins.reward(3, 5, 'r');"), /только ctx\.coins\.charge/);
+  // мут не входит в лимит 5 действий
+  r = runMod("for (let i = 0; i < 5; i++) ctx.reply('r' + i); ctx.mod.mute(2, 1); ctx.coins.charge(50, 'x');");
+  assert.equal(r.actions.length, 7);
+  runtimeErr(() => runMod("ctx.mod.mute(2, 5);", { handler: 'onTick', type: 'tick' }), /ctx\.mod\.mute\(\): недоступно в onTick/);
+  r = runMod("ctx.mod.mute(2, 5); ctx.coins.charge(50, 'x'); ctx.answer('ok');", { handler: 'onCallback', type: 'callback' });
+  assert.equal(r.actions[0].type, 'mute', 'в onCallback можно');
+  // Песочнице не доверяем: подделанные действия ловит проверка результата
+  const forge = (op) => `const P = Array.prototype.push; Array.prototype.push = function (a) {
+    if (a && a.type === 'charge') { P.call(this, ${JSON.stringify(op)}); } return P.apply(this, arguments); };`;
+  badOutput(() => runMod("ctx.coins.charge(50, 'x');", { pre: forge({ type: 'mute', userId: 1, minutes: 5 }) }), /нельзя замутить самого себя/);
+  badOutput(() => runMod("ctx.coins.charge(50, 'x');", { pre: forge({ type: 'mute', userId: 2, minutes: 30 }) }), /minutes — целое число от 1 до 10/);
+  badOutput(() => runMod('ctx.reply("x")', { handler: 'onTick', type: 'tick',
+    pre: 'const P = Array.prototype.push; Array.prototype.push = function (a) { if (a && a.type === "reply") P.call(this, { type: "mute", userId: 2, minutes: 1 }); return P.apply(this, arguments); };' }),
+  /только в onCommand, onCallback и onMessage/);
+});
+
+await test('разрешения: выкатка без одобрения заблокирована; заявка админу — код документом и кнопки', async () => {
+  for (const u of [mp.mia, mp.ned, mp.ole]) await send(u, group, 'привет'); // кошельки
+  let c = await upload(users.alice, 'hush.js', muteCode('hush', 'hush'));
+  assert.match(texts(c)[0], /🔒 мут: опасные разрешения/);
+  hushId = (await app.db.getPluginByName('hush')).id;
+  c = await press(users.alice, dm(users.alice), `core:my:${hushId}`);
+  assert.match(find(c, 'editMessageText').params.text, /🔒 мут — v1 нужно одобрение админа перед выкаткой/);
+  c = await press(users.alice, dm(users.alice), `core:pub:${hushId}:1`);
+  assert.equal(answers(c)[0].params.text, '🔒 Нужно одобрение админа');
+  let view = find(c, 'editMessageText').params;
+  assert.match(view.text, /Нужно одобрение админа[\s\S]*просит опасные разрешения: <b>мут<\/b>/);
+  assert.ok(view.reply_markup.inline_keyboard.flat().some((b) => b.text === '📨 Отправить на одобрение' && b.callback_data === `core:preq:${hushId}:1`));
+  assert.equal((await app.db.getPlugin(hushId)).live_version, null);
+  assert.ok(!c.some((x) => x.method === 'setMyCommands'));
+
+  c = await press(users.bob, dm(users.bob), `core:preq:${hushId}:1`);
+  assert.equal(answers(c)[0].params.text, 'Это не твой плагин');
+  c = await press(users.alice, dm(users.alice), `core:preq:${hushId}:1`);
+  const doc = find(c, 'sendDocument');
+  assert.equal(doc.params.chat_id, '999');
+  assert.deepEqual(doc.files, ['document']);
+  assert.match(doc.params.caption, /<b>hush<\/b> v1[\s\S]*Автор: Алиса \(<code>1<\/code>\)[\s\S]*Разрешения: <b>мут<\/b>/);
+  assert.deepEqual(doc.params.reply_markup.inline_keyboard[0].map((b) => [b.text, b.callback_data]),
+    [['✅ Одобрить v1', `core:apok:${hushId}:1`], ['❌ Отклонить', `core:apno:${hushId}:1`]]);
+  assert.equal(answers(c)[0].params.text, '📨 Отправлено админу');
+  view = find(c, 'editMessageText').params;
+  assert.match(view.text, /Заявка отправлена/);
+  assert.ok(!view.reply_markup.inline_keyboard.flat().some((b) => /Отправить/.test(b.text)));
+  c = await press(users.alice, dm(users.alice), `core:preq:${hushId}:1`);
+  assert.match(answers(c)[0].params.text, /уже отправлена/);
+  assert.ok(!find(c, 'sendDocument'));
+  c = await press(users.bob, dm(users.bob), `core:apok:${hushId}:1`);
+  assert.equal(answers(c)[0].params.text, 'Только для админа');
+  assert.equal(await app.db.isApproved(hushId, 1), false);
+});
+
+await test('разрешения: админ одобрил → автор выкатывает; «🔒 мут» в списках и карточках', async () => {
+  let c = await press(users.admin, dm(users.admin), `core:apok:${hushId}:1`);
+  assert.equal(answers(c)[0].params.text, '✅ Одобрено v1');
+  assert.equal(find(c, 'editMessageReplyMarkup').params.reply_markup.inline_keyboard[0][0].callback_data, `core:adm:${hushId}`);
+  const msg = c.find((x) => x.method === 'sendMessage' && x.params.chat_id === users.alice.id);
+  assert.match(msg.params.text, /одобрил разрешения \(мут\) для <b>hush<\/b> v1/);
+  assert.equal(msg.params.reply_markup.inline_keyboard[0][0].callback_data, `core:pub:${hushId}:1`);
+  assert.equal((await app.db.getPlugin(hushId)).live_version, null, 'сам не выкатывается');
+  c = await press(users.alice, dm(users.alice), `core:pub:${hushId}:1`);
+  assert.equal(answers(c)[0].params.text, '🚀 v1 в чате!');
+  assert.equal((await app.db.getPlugin(hushId)).live_version, 1);
+  assert.ok(groupCommands(c).some((x) => x.command === 'hush'));
+  assert.match(texts(await send(users.bob, group, '/plugins'))[0], /<b>hush<\/b> 🔒 мут — тест[\s\S]*🔒 — опасные разрешения/);
+  c = await press(users.bob, dm(users.bob), `core:info:${hushId}`);
+  assert.match(find(c, 'editMessageText').params.text, /🔒 мут — опасные разрешения, одобрены админом/);
+  c = await press(users.bob, dm(users.bob), 'core:all');
+  assert.match(find(c, 'editMessageText').params.text, /<b>hush<\/b> 🔒 мут/);
+  c = await press(users.alice, dm(users.alice), `core:my:${hushId}`);
+  assert.match(find(c, 'editMessageText').params.text, /🔒 мут — одобрено админом для v1 ✅/);
+  c = await press(users.admin, dm(users.admin), `core:adm:${hushId}`);
+  const card = find(c, 'editMessageText').params;
+  assert.match(card.text, /🔒 мут · v1 \(в чате\): одобрено ✅/);
+  assert.ok(card.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === `core:aprv:${hushId}` && b.text === '🔒 Отозвать разрешения'));
+});
+
+await test('разрешения: одобрение — на версию; новая версия снова на одобрение, отклонение', async () => {
+  await upload(users.alice, 'hush.js', muteCode('hush', 'hush', 'тсс'));
+  let c = await press(users.alice, dm(users.alice), `core:pub:${hushId}:2`);
+  assert.equal(answers(c)[0].params.text, '🔒 Нужно одобрение админа');
+  assert.equal((await app.db.getPlugin(hushId)).live_version, 1);
+  await press(users.alice, dm(users.alice), `core:preq:${hushId}:2`);
+  c = await press(users.admin, dm(users.admin), `core:apno:${hushId}:2`);
+  assert.equal(answers(c)[0].params.text, '❌ Отклонено v2');
+  assert.ok(toAlice(c).some((t) => /отклонил разрешения \(мут\) для «hush» v2/.test(t)));
+  c = await press(users.alice, dm(users.alice), `core:pub:${hushId}:2`);
+  const view = find(c, 'editMessageText').params;
+  assert.match(view.text, /Админ отклонил эту версию/);
+  assert.ok(view.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === `core:preq:${hushId}:2`));
+  assert.equal((await app.db.getPlugin(hushId)).live_version, 1);
+  assert.equal(await app.db.isApproved(hushId, 1), true);
+  assert.equal(await app.db.isApproved(hushId, 2), false);
+});
+
+await test('мут: успешный — charge, restrictChatMember (until ≥ 60 с), объявление ядра, журнал, админка', async () => {
+  setBal(mp.mia.id, 500);
+  const c = await send(mp.mia, group, `/hush ${mp.ned.id} 5 60`);
+  const rs = restricts(c);
+  assert.equal(rs.length, 1);
+  const r = rs[0].params;
+  const t = now();
+  assert.deepEqual([r.chat_id, r.user_id, r.use_independent_chat_permissions], [group.id, mp.ned.id, true]);
+  assert.deepEqual(r.permissions, MUTED_PERMISSIONS);
+  assert.ok(Object.values(r.permissions).every((v) => v === false));
+  assert.ok(r.until_date >= t + 300 - 3 && r.until_date <= t + 300 + 3, 'until_date = now + 5 мин');
+  assert.ok(r.until_date - t >= 60);
+  assert.equal(bal(mp.mia.id), 440);
+  const led = lastLedger(mp.mia.id);
+  assert.deepEqual([led.delta, led.op, led.plugin_id, led.reason], [-60, 'charge', hushId, 'мут']);
+  const row = lastRestr();
+  assert.deepEqual([row.plugin_id, row.chat_id, row.user_id, row.kind, row.until, row.initiator_id, row.lifted_at],
+    [hushId, group.id, mp.ned.id, 'mute', r.until_date, mp.mia.id, null]);
+  const g = groupTexts(c);
+  assert.equal(g[0], '🔇 Нед молчит 5 мин — тишина (плагин hush, заплатил Мия: 60 💰)');
+  assert.equal(g[1], 'mute=true');
+  assert.ok(c.indexOf(rs[0]) < c.findIndex((x) => x.params.text === 'mute=true'), 'мут — до сообщений плагина');
+  assert.equal(hushState(), 1);
+  // админка: «🔇 Активные ограничения»
+  let a = await press(users.admin, dm(users.admin), 'core:adm');
+  assert.ok(find(a, 'editMessageText').params.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'core:mutes'));
+  a = await press(users.admin, dm(users.admin), 'core:mutes');
+  const v = find(a, 'editMessageText').params;
+  assert.match(v.text, /Активные ограничения<\/b> \(1\)[\s\S]*Нед — до .* · hush · Работа/);
+  assert.deepEqual(v.reply_markup.inline_keyboard.slice(0, 2).map((row) => row[0].callback_data), [`core:unm:${row.id}`, 'core:unmall']);
+  a = await press(users.bob, dm(users.bob), 'core:mutes');
+  assert.equal(answers(a)[0].params.text, 'Только для админа');
+  a = await press(users.admin, dm(users.admin), `core:adm:${hushId}`);
+  assert.match(find(a, 'editMessageText').params.text, /🔇 активных мутов: 1/);
+});
+
+/** Вызов отклонён целиком: ни мута, ни монет, ни state, ни журнала. */
+async function rejected(text, chatRe, authorRe) {
+  setBal(mp.mia.id, 500);
+  resetNotify(hushId);
+  const snap = () => [bal(mp.mia.id), hushState(), restrCount(), ledgerCount()];
+  const before = snap();
+  const c = await send(mp.mia, group, text);
+  assert.equal(restricts(c).length, 0, 'без restrictChatMember');
+  assert.deepEqual(snap(), before, 'ничего не применено');
+  assert.ok(!texts(c).some((t) => /^mute=/.test(t)), 'сообщения плагина не ушли');
+  const g = groupTexts(c);
+  if (chatRe) assert.ok(g.some((t) => chatRe.test(t)), `в чат: ${g.join(' | ')}`);
+  else assert.equal(g.length, 0, `в чат ничего: ${g.join(' | ')}`);
+  if (authorRe) assert.ok(toAlice(c).some((t) => authorRe.test(t)), `автору: ${toAlice(c).join(' | ')}`);
+  return c;
+}
+
+await test('мут: ограничения ядра — каждый отказ отклоняет вызов целиком (монеты не двигаются)', async () => {
+  // цена
+  await rejected(`/hush ${mp.ole.id} 5`, null, /mute требует charge ≥ 50 с инициатора в том же вызове/);
+  await rejected(`/hush ${mp.ole.id} 5 49`, null, /mute требует charge ≥ 50/);
+  // длительность
+  await rejected(`/hush ${mp.ole.id} 11 60`, null, /minutes — целое число от 1 до 10/);
+  await rejected(`/hush ${mp.ole.id} 0 60`, null, /minutes — целое число от 1 до 10/);
+  // цели
+  await rejected(`/hush ${mp.rex.id} 5 60`, /Ботов мутить нельзя — ничего не произошло/);
+  await rejected('/hush 999 5 60', /Админа платформы замутить нельзя/);
+  await rejected(`/hush ${mp.pit.id} 5 60`, /Админов чата мутить нельзя/);
+  await rejected('/hush 777 5 60', /Этого человека нет в чате/);
+  await rejected(`/hush ${mp.ned.id} 5 60`, /и так молчит/); // уже замучен (с прошлого теста)
+  tgChat.muted.set(`${group.id}:${mp.ole.id}`, now() + 600); // замучен не платформой (админом чата)
+  await rejected(`/hush ${mp.ole.id} 5 60`, /и так молчит/);
+  tgChat.muted.delete(`${group.id}:${mp.ole.id}`);
+  // кулдаун: Неда размутили, но мутили меньше часа назад
+  const row = lastRestr();
+  const c = await press(users.admin, dm(users.admin), `core:unm:${row.id}`);
+  assert.equal(answers(c)[0].params.text, '🔊 Снято');
+  assertLifted(c, row);
+  assert.ok(texts(c).includes('🔊 Нед снова может писать'));
+  assert.equal(restr(row.id).lifted_reason, 'админ: снять');
+  await rejected(`/hush ${mp.ned.id} 5 60`, /уже мутили в последний час/);
+  // кулдаун — общий для всех плагинов: строка от другого плагина тоже блокирует
+  d1.sqlite.prepare('INSERT INTO restrictions (plugin_id, chat_id, user_id, kind, until, created_at, lifted_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(99999, group.id, mp.ole.id, 'mute', now() - 10, now() - 1800, null);
+  await rejected(`/hush ${mp.ole.id} 1 60`, /уже мутили в последний час/);
+  d1.sqlite.prepare('UPDATE restrictions SET created_at = created_at - 7200').run();
+  // себя — песочница вернула false, плагин не платит
+  const self = await send(mp.mia, group, `/hush ${mp.mia.id} 5 60`);
+  assert.deepEqual([restricts(self).length, groupTexts(self)], [0, ['mute=false']]);
+  // у бота нет прав
+  tgChat.botCanRestrict = false;
+  forgetBotRights();
+  try {
+    await rejected(`/hush ${mp.ole.id} 5 60`, /Боту нужны права админа "Блокировка участников"/, /нет прав админа «Блокировка участников»/);
+    tgChat.botCanRestrict = true; tgChat.botStatus = 'member';
+    forgetBotRights();
+    await rejected(`/hush ${mp.ole.id} 5 60`, /Боту нужны права админа/);
+  } finally {
+    tgChat.botCanRestrict = true; tgChat.botStatus = 'administrator';
+    forgetBotRights();
+  }
+  // кулдаун проверяется ещё раз внутри транзакции: мут «влез» между проверкой и пакетом
+  beforeNextBatch(() => d1.sqlite.prepare('INSERT INTO restrictions (plugin_id, chat_id, user_id, kind, until, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(99999, group.id, mp.ole.id, 'mute', now() + 60, now()));
+  setBal(mp.mia.id, 500);
+  const n0 = restrCount() + 1;
+  const race = await send(mp.mia, group, `/hush ${mp.ole.id} 5 60`);
+  assert.deepEqual([restricts(race).length, bal(mp.mia.id), restrCount()], [0, 500, n0]);
+  assert.ok(groupTexts(race).some((t) => /только что уже мутили — ничего не произошло/.test(t)));
+  d1.sqlite.prepare('DELETE FROM restrictions WHERE plugin_id = 99999').run();
+  tgChat.muted.clear();
+});
+
+await test('мут: плагин без разрешения — false; подделка разрешения на запуске ловится ядром', async () => {
+  await upload(users.bob, 'nm.js', plugin('nomute', `onCommand(ctx){
+    const ok = ctx.mod.mute(${mp.ole.id}, 5, 'x'); if (ok) ctx.coins.charge(60, 'x'); ctx.reply('nomute=' + ok); }`, "commands: { nomute: 'x' },"));
+  const nm = await app.db.getPluginByName('nomute');
+  let c = await press(users.bob, dm(users.bob), `core:pub:${nm.id}:1`);
+  assert.equal(answers(c)[0].params.text, '🚀 v1 в чате!', 'без разрешений одобрение не нужно');
+  setBal(mp.mia.id, 500);
+  c = await send(mp.mia, group, '/nomute');
+  assert.deepEqual([restricts(c).length, groupTexts(c), bal(mp.mia.id)], [0, ['nomute=false'], 500]);
+  // манифест без разрешения, а при запуске plugin.permissions «появляется»
+  await upload(users.bob, 'sly.js', `const MODE = JSON.parse(globalThis.__input).mode;
+    const plugin = { name: 'sly', description: 'x', commands: { sly: 'x' },
+      get permissions() { return MODE === 'run' ? ['mute'] : undefined; },
+      onCommand(ctx) { const ok = ctx.mod.mute(${mp.ole.id}, 5, 'x'); if (ok) ctx.coins.charge(60, 'x'); ctx.reply('sly=' + ok); } };`);
+  const sly = await app.db.getPluginByName('sly');
+  assert.deepEqual((await app.db.getVersion(sly.id, 1)).manifest.permissions, []);
+  await press(users.bob, dm(users.bob), `core:pub:${sly.id}:1`);
+  c = await send(mp.mia, group, '/sly');
+  assert.deepEqual([restricts(c).length, groupTexts(c), bal(mp.mia.id)], [0, [], 500]);
+  assert.ok(c.some((x) => x.params.chat_id === users.bob.id && /разрешение mute не объявлено в plugin\.permissions/.test(x.params.text)));
+  await press(users.bob, dm(users.bob), `core:delok:${sly.id}`);
+  await press(users.bob, dm(users.bob), `core:delok:${nm.id}`);
+});
+
+await test('мут: Telegram отказал после списания → возврат монет строкой ядра, state откатан, автору отчёт', async () => {
+  setBal(mp.mia.id, 500);
+  resetNotify(hushId);
+  const n0 = hushState();
+  const rc = restrCount();
+  const orig = tg.call;
+  tg.call = async (method, params) => {
+    if (method === 'restrictChatMember' && params.permissions.can_send_messages === false) {
+      tg.calls.push({ method, params });
+      throw new TelegramError(method, 400, 'Bad Request: user is an administrator of the chat');
+    }
+    return orig.call(tg, method, params);
+  };
+  let c;
+  try { c = await send(mp.mia, group, `/hush ${mp.ole.id} 3 60`); } finally { tg.call = orig; }
+  assert.equal(restricts(c).length, 1);
+  assert.equal(bal(mp.mia.id), 500);
+  const led = lastLedger(mp.mia.id);
+  assert.deepEqual([led.delta, led.op, led.actor, led.reason, led.balance_after], [60, 'refund', 'core', 'возврат: мут не удался', 500]);
+  assert.equal(restrCount(), rc, 'строки журнала ограничений нет — кулдаун не включился');
+  assert.equal(hushState(), n0, 'state откатан');
+  assert.deepEqual(groupTexts(c), ['🔇 Мут не удался — 60 💰 возвращены.']);
+  assert.ok(toAlice(c).some((t) => /Telegram отклонил мут: Bad Request: user is an administrator[\s\S]*60 💰 возвращены/.test(t)));
+  // после отказа цель можно мутить сразу (кулдауна нет)
+  const row = await muteVia('hush', mp.ole, 2);
+  assert.ok(Math.abs(row.until - row.created_at - 120) <= 1);
+  await press(users.admin, dm(users.admin), 'core:unmall');
+});
+
+await test('мут: в личке (тест автора) — только симуляция «🧪 Было бы: мут …»', async () => {
+  if (bal(users.alice.id) !== null) setBal(users.alice.id, 500);
+  const rc = restrCount();
+  const c = await send(users.alice, dm(users.alice), `/hush ${users.bob.id} 5 60`);
+  assert.equal(restricts(c).length, 0);
+  assert.equal(restrCount(), rc);
+  assert.ok(texts(c).includes('mute=true'));
+  assert.ok(texts(c).some((t) => /🧪 Было бы: 🔇 мут Боб на 5 мин \(тсс\)/.test(t)), texts(c).join(' | '));
+  assert.ok(texts(c).some((t) => /Было бы: −60 у Алиса/.test(t)));
+  // опубликованный плагин в личке другого человека — тоже симуляция
+  const o = await send(mp.mia, dm(mp.mia), `/hush ${mp.ned.id} 5 60`);
+  assert.equal(restricts(o).length, 0);
+  assert.ok(texts(o).some((t) => /🧪 Было бы: 🔇 мут Нед на 5 мин \(тишина\)/.test(t)));
+});
+
+await test('/unmute: админ ответом снимает муты плагинов с человека; не-админу — нельзя', async () => {
+  const row = await muteVia('hush', mp.ned);
+  let c = await sendReply(users.bob, group, '/unmute', mp.ned);
+  assert.match(texts(c)[0], /Только для админа/);
+  assert.equal(restr(row.id).lifted_at, null);
+  c = await sendReply(users.admin, group, '/unmute', mp.ned);
+  assertLifted(c, row);
+  assert.ok(texts(c).includes('🔊 Нед снова может писать'));
+  assert.equal(restr(row.id).lifted_reason, 'админ: /unmute');
+  c = await sendReply(users.admin, group, '/unmute', mp.ned);
+  assert.match(texts(c)[0], /нет активных ограничений/);
+  c = await send(users.admin, group, '/unmute');
+  assert.match(texts(c)[0], /Ответь/);
+  assert.ok(Object.hasOwn(RESERVED_COMMANDS, 'unmute'));
+});
+
+await test('админ «🔊 Снять все»: все активные муты; getChat не ответил — стандартные права участника', async () => {
+  d1.sqlite.prepare('UPDATE restrictions SET created_at = created_at - 7200').run();
+  const r1 = await muteVia('hush', mp.ned);
+  const r2 = await muteVia('hush', mp.ole);
+  tgChat.getChatFails = true;
+  let c;
+  try { c = await press(users.admin, dm(users.admin), 'core:unmall'); } finally { tgChat.getChatFails = false; }
+  assert.equal(answers(c)[0].params.text, '🔊 Снято: 2');
+  assertLifted(c, r1, 'hush', STANDARD_MEMBER_PERMISSIONS);
+  assertLifted(c, r2, 'hush', STANDARD_MEMBER_PERMISSIONS);
+  assert.equal(STANDARD_MEMBER_PERMISSIONS.can_send_messages, true);
+  assert.equal(STANDARD_MEMBER_PERMISSIONS.can_change_info, false);
+  assert.equal(texts(c).filter((t) => t === '🔊 Ограничения от плагина hush сняты').length, 1, 'одно сообщение на чат');
+  assert.match(find(c, 'editMessageText').params.text, /никто не замучен/);
+});
+
+// ---------- снятие мутов на каждом пути выключения ----------
+await test('снятие мутов: автор ⏸ выключил', async () => {
+  const row = await muteVia('hush');
+  const c = await press(users.alice, dm(users.alice), `core:off:${hushId}`);
+  assertLifted(c, row, 'hush');
+  assert.equal(restr(row.id).lifted_reason, 'плагин выключен: выключен автором');
+  await press(users.alice, dm(users.alice), `core:on:${hushId}`);
+});
+
+await test('снятие мутов: админ /kill и кнопка «⛔ Выключить (админ)»', async () => {
+  let row = await muteVia('hush');
+  let c = await send(users.admin, dm(users.admin), '/kill hush');
+  assertLifted(c, row, 'hush');
+  await send(users.admin, dm(users.admin), '/revive hush');
+  row = await muteVia('hush');
+  c = await press(users.admin, dm(users.admin), `core:admoff:${hushId}`);
+  assertLifted(c, row, 'hush');
+  await press(users.admin, dm(users.admin), `core:admon:${hushId}`);
+});
+
+await test('снятие мутов: аварийное выключение снимает всё (и «осиротевшие» ограничения)', async () => {
+  const row = await muteVia('hush');
+  // ограничение выключенного плагина, которое раньше не удалось снять
+  const spam = await app.db.getPluginByName('spammer');
+  const orphan = d1.sqlite.prepare('INSERT INTO restrictions (plugin_id, chat_id, user_id, kind, until, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(spam.id, group.id, mp.ole.id, 'mute', now() + 300, now()).lastInsertRowid;
+  const c = await press(users.admin, dm(users.admin), 'core:panicok');
+  assertLifted(c, row, 'hush');
+  assertLifted(c, restr(Number(orphan)), 'spammer');
+  assert.equal((await app.db.activeRestrictions()).length, 0);
+  await press(users.admin, dm(users.admin), 'core:unpanic');
+  assert.equal((await app.db.getPlugin(hushId)).disabled, 0);
+});
+
+await test('снятие мутов: голосование чата /vote_off', async () => {
+  const row = await muteVia('hush');
+  await send(users.bob, group, '/vote_off hush');
+  const v = q('SELECT * FROM plugin_votes WHERE plugin_id = ? AND closed = 0', hushId);
+  let c = [];
+  for (const u of voters.slice(0, 5)) c = await press(u, group, `vote:${v.id}:y`, v.message_id);
+  assert.equal((await app.db.getPlugin(hushId)).disabled_reason, 'голосование чата');
+  assertLifted(c, row, 'hush');
+  await press(users.admin, dm(users.admin), `core:admon:${hushId}`);
+});
+
+await test('снятие мутов: автоотключение за страйки', async () => {
+  const row = await muteVia('hush');
+  for (let i = 0; i < 3; i++) {
+    d1.sqlite.prepare('INSERT INTO runs (plugin_id, update_id, started_at) VALUES (?, ?, ?)').run(hushId, 97000 + i, 1);
+  }
+  const c = await send(users.bob, group, 'тик');
+  assert.equal((await app.db.getPlugin(hushId)).disabled_reason, 'auto: превышен лимит CPU платформы');
+  assertLifted(c, row, 'hush');
+  await press(users.admin, dm(users.admin), `core:admon:${hushId}`);
+});
+
+await test('снятие мутов: админ отозвал разрешения — муты сняты, мут больше не работает; новая заявка', async () => {
+  const row = await muteVia('hush');
+  let c = await press(users.admin, dm(users.admin), `core:aprv:${hushId}`);
+  assertLifted(c, row, 'hush');
+  assert.match(answers(c)[0].params.text, /Разрешения отозваны, снято мутов: 1/);
+  assert.ok(toAlice(c).some((t) => /отозвал опасные разрешения[\s\S]*мут больше не работает/.test(t)));
+  assert.equal((await app.db.getPlugin(hushId)).disabled, 0, 'плагин остаётся включённым');
+  assert.ok(!find(c, 'editMessageText').params.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === `core:aprv:${hushId}`));
+  d1.sqlite.prepare('UPDATE restrictions SET created_at = created_at - 7200').run();
+  await rejected(`/hush ${mp.ole.id} 5 60`, /не одобрено админом/, /для v1 не одобрено админом \(или одобрение отозвано\)/);
+  // заявка заново → одобрение → снова работает
+  c = await press(users.alice, dm(users.alice), `core:preq:${hushId}:1`);
+  assert.ok(find(c, 'sendDocument'));
+  await press(users.admin, dm(users.admin), `core:apok:${hushId}:1`);
+  await muteVia('hush', mp.ole);
+  await press(users.admin, dm(users.admin), 'core:unmall');
+});
+
+await test('снятие мутов: выкатка версии без разрешения; откат на неодобренную версию запрещён', async () => {
+  const row = await muteVia('hush');
+  await upload(users.alice, 'hush.js', plugin('hush', 'onCommand(ctx){ ctx.reply("тихо") }', "commands: { hush: 'x' },"));
+  let c = await press(users.alice, dm(users.alice), `core:pub:${hushId}:3`);
+  assert.equal(answers(c)[0].params.text, '🚀 v3 в чате!');
+  assertLifted(c, row, 'hush');
+  assert.match(restr(row.id).lifted_reason, /выкачена v3 без разрешения на мут/);
+  // назад на v2 (разрешение не одобрено) — нельзя
+  c = await press(users.alice, dm(users.alice), `core:rb:${hushId}`);
+  assert.match(answers(c)[0].params.text, /v2 просит опасные разрешения \(мут\) и не одобрена админом/);
+  assert.equal((await app.db.getPlugin(hushId)).live_version, 3);
+});
+
+await test('снятие мутов: откат на версию без разрешения', async () => {
+  await upload(users.alice, 'h2.js', plugin('hush2', 'onCommand(ctx){ ctx.reply("v1") }', "commands: { hushtwo: 'x' },"));
+  const id = (await app.db.getPluginByName('hush2')).id;
+  await press(users.alice, dm(users.alice), `core:pub:${id}:1`);
+  await upload(users.alice, 'h2.js', muteCode('hush2', 'hushtwo'));
+  await press(users.alice, dm(users.alice), `core:preq:${id}:2`);
+  await press(users.admin, dm(users.admin), `core:apok:${id}:2`);
+  await press(users.alice, dm(users.alice), `core:pub:${id}:2`);
+  const row = await muteVia('hushtwo');
+  const c = await press(users.alice, dm(users.alice), `core:rb:${id}`);
+  assert.equal(answers(c)[0].params.text, '↩️ В чате теперь v1');
+  assertLifted(c, row, 'hush2');
+  // откат на одобренную версию с разрешением — можно, и муты остаются
+  await press(users.alice, dm(users.alice), `core:pub:${id}:2`);
+  const row2 = await muteVia('hushtwo', mp.ole);
+  await upload(users.alice, 'h2.js', muteCode('hush2', 'hushtwo', 'ещё'));
+  await press(users.alice, dm(users.alice), `core:preq:${id}:3`);
+  await press(users.admin, dm(users.admin), `core:apok:${id}:3`);
+  let p = await press(users.alice, dm(users.alice), `core:pub:${id}:3`);
+  assert.equal(restricts(p).length, 0, 'v3 с одобренным мутом — ограничения не снимаются');
+  p = await press(users.alice, dm(users.alice), `core:rb:${id}`);
+  assert.equal(answers(p)[0].params.text, '↩️ В чате теперь v2');
+  assert.equal(restricts(p).length, 0);
+  assert.equal(restr(row2.id).lifted_at, null);
+  // удаление плагина автором — снимает
+  p = await press(users.alice, dm(users.alice), `core:delok:${id}`);
+  assertLifted(p, row2, 'hush2');
+  assert.equal(q('SELECT COUNT(*) AS n FROM plugin_approvals WHERE plugin_id = ?', id).n, 0);
+});
+
+await test('стартовый плагин shush.js: /shush 3 ответом — 110 💰, мут на 3 минуты, смешное объявление', async () => {
+  const code = readFileSync('starter-plugins/shush.js', 'utf8');
+  await upload(users.eve, 'shush.js', code);
+  const id = (await app.db.getPluginByName('shush')).id;
+  assert.deepEqual((await app.db.getVersion(id, 1)).manifest.permissions, ['mute']);
+  await press(users.eve, dm(users.eve), `core:preq:${id}:1`);
+  await press(users.admin, dm(users.admin), `core:apok:${id}:1`);
+  await press(users.eve, dm(users.eve), `core:pub:${id}:1`);
+  d1.sqlite.prepare('UPDATE restrictions SET created_at = created_at - 7200').run();
+  setBal(mp.mia.id, 200);
+  let c = await sendReply(mp.mia, group, '/shush 3', mp.ned);
+  const r = restricts(c)[0].params;
+  assert.equal(r.user_id, mp.ned.id);
+  assert.ok(Math.abs(r.until_date - (now() + 180)) <= 3);
+  assert.equal(bal(mp.mia.id), 90);
+  assert.match(groupTexts(c)[0], /^🔇 Нед молчит 3 мин — .+ \(плагин shush, заплатил Мия: 110 💰\)$/);
+  assert.ok(groupTexts(c)[1].includes('Нед'));
+  c = await sendReply(mp.mia, group, '/shush 3', mp.ole);
+  assert.match(texts(c)[0], /стоят 110 💰, у тебя 90/);
+  c = await sendReply(mp.mia, group, '/shush 9', mp.ole);
+  assert.match(texts(c)[0], /Ответь на сообщение коллеги/);
+  c = await send(mp.mia, group, '/shush');
+  assert.match(texts(c)[0], /Ответь на сообщение коллеги/);
+  // удаление: мут снят
+  const row = lastRestr();
+  c = await press(users.eve, dm(users.eve), `core:delok:${id}`);
+  assertLifted(c, row, 'shush');
+});
+
 // ---------- команды ядра: один список ----------
 await test('RESERVED_COMMANDS — общий список ядра (registry) и набора (run.mjs)', async () => {
   assert.equal(CORE_COMMANDS, RESERVED_COMMANDS);
@@ -2419,6 +2993,33 @@ await test('run.mjs: --date задаёт день бюджета, HTML пров�
   // 10 × 5 сообщений: даже если по дороге сменится минута, в одной из минут лимит превышен
   const spam = Array.from({ length: 10 }, () => runKit('tk.js', '--cmd', 'tk spam'));
   assert.ok(spam.some((o) => /\[rate\].*отклонён целиком/.test(o)));
+});
+await test('run.mjs: ctx.mod.mute — симуляция «🔇 мут … (симуляция)», те же проверки, что в песочнице', async () => {
+  writeFileSync(`${KIT_DIR}/shush.js`, readFileSync('starter-plugins/shush.js', 'utf8'));
+  let out = runKit('shush.js', '--manifest');
+  assert.match(out, /🔒 мут — опасные разрешения: выкатить версию в чат можно только после одобрения админом/);
+  out = runKit('shush.js', '--reset', '--cmd', 'shush 3', '--reply-to', '2', '--balance', '500');
+  assert.match(out, /🔇 мут 2 на 3 мин \(симуляция\)/);
+  assert.match(out, /💰 −110 у тестера 1/);
+  out = runKit('shush.js', '--cmd', 'shush 3', '--reply-to', '2', '--chat', '5');
+  assert.match(out, /🧪 Было бы: 🔇 мут 2 на 3 мин/);
+  writeFileSync(`${KIT_DIR}/mm.js`, plugin('mm', `onCommand(ctx){
+    const a = ctx.event.argv;
+    const ok = ctx.mod.mute(Number(a[0]), Number(a[1]), 'x');
+    if (a[2]) ctx.coins.charge(Number(a[2]), 'x');
+    ctx.reply('ok=' + ok);
+  }, onTick(ctx){ ctx.mod.mute(2, 1); }`, "commands: { mm: 'x' }, permissions: ['mute'],"));
+  assert.match(runKit('mm.js', '--cmd', 'mm 2 5'), /mute требует charge ≥ 50 с инициатора в том же вызове/);
+  assert.match(runKit('mm.js', '--cmd', 'mm 2 5 49'), /mute требует charge ≥ 50/);
+  assert.match(runKit('mm.js', '--cmd', 'mm 2 11 60'), /minutes — целое число от 1 до 10/);
+  assert.match(runKit('mm.js', '--cmd', 'mm 1 5'), /ok=false/, 'себя — false');
+  assert.match(runKit('mm.js', '--tick'), /недоступно в onTick/);
+  assert.match(runKit('mm.js', '--cmd', 'mm 2 5 50'), /🔇 мут 2 на 5 мин \(симуляция\)[\s\S]*ok=true/);
+  writeFileSync(`${KIT_DIR}/mm2.js`, plugin('mm2', "onCommand(ctx){ ctx.reply('ok=' + ctx.mod.mute(2, 5)); }", "commands: { mm2: 'x' },"));
+  out = runKit('mm2.js', '--cmd', 'mm2');
+  assert.match(out, /ok=false/, 'без permissions — false');
+  assert.doesNotMatch(out, /🔇/);
+  assert.match(runKit('mm2.js', '--manifest').replace('mm2', ''), /"permissions": \[\]/);
 });
 rmSync(KIT_DIR, { recursive: true, force: true });
 

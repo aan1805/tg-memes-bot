@@ -9,7 +9,7 @@ import {
 } from './dm.js';
 import { CORE_COMMANDS } from './registry.js';
 import { checkGroup, handleMyChatMember, isMember, isAdmin, allowCurrentChat } from './access.js';
-import { handleProfile, handleTop, handleMenu, handleMenuPage, handleGive } from './chat.js';
+import { handleProfile, handleTop, handleMenu, handleMenuPage, handleGive, handleUnmute } from './chat.js';
 import { handleVoteOff, handleVoteCallback } from './votes.js';
 
 const DENIED = 'Я работаю только для участников чата, в котором живу. Если ты оттуда — сначала вступи в чат.';
@@ -75,6 +75,7 @@ async function handleMessage(app, message, updateId) {
         case 'top': return handleTop(app, message);
         case 'give': return handleGive(app, message, cmd);
         case 'vote_off': return handleVoteOff(app, message, cmd);
+        case 'unmute': return handleUnmute(app, message);
       }
       return;
     }

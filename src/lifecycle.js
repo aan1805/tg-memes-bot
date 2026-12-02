@@ -8,6 +8,7 @@
 
 import { syncCommands } from './registry.js';
 import { notifyAdmin } from './access.js';
+import { liftPluginRestrictions, liftAllRestrictions } from './permissions.js';
 
 /** Причина аварийного выключения всех плагинов (по ней же их включают обратно). */
 export const REASON_EMERGENCY = 'админ: аварийное выключение';
@@ -48,7 +49,8 @@ export async function disablePlugin(app, pluginId, reason, { by, reenableAfter =
 
   await app.db.setDisabled(plugin.id, true, reason, reenableAfter);
 
-  // TODO(permissions): снять активные ограничения плагина (муты и т.п.)
+  // Сразу снять активные ограничения плагина (муты). Никогда не бросает: выключение важнее.
+  await liftPluginRestrictions(app, plugin.id, `плагин выключен: ${reason}`);
 
   if (sync) await syncCommands(app.tg, app.db);
 
@@ -96,6 +98,8 @@ export async function emergencyDisableAll(app) {
     await disablePlugin(app, p.id, REASON_EMERGENCY, { by: 'emergency', sync: false });
     names.push(p.name);
   }
+  // и всё, что осталось (уже выключенные плагины, не снятые раньше ограничения)
+  await liftAllRestrictions(app, REASON_EMERGENCY);
   await syncCommands(app.tg, app.db);
   return names;
 }

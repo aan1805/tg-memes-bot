@@ -10,6 +10,9 @@ import {
 } from './economy.js';
 import { disablePlugin } from './lifecycle.js';
 import { notifyAdmin } from './access.js';
+import {
+  precheckMute, forgetBotRights, liftRestrictionById, memberName, MUTED_PERMISSIONS, MUTE_COOLDOWN, BOT_NEEDS_RIGHTS,
+} from './permissions.js';
 
 export const MAX_STRIKES = 3;              // «убитых» запусков до автоотключения
 export const MAX_ACTIONS_PER_MINUTE = 20;  // сообщений плагина в одном чате в минуту (reply/edit/send*/…ByKey)
@@ -131,13 +134,15 @@ export async function executePlugin(app, target, handler, event, { updateId, cal
 
   const runId = await db.startRun(plugin.id, updateId);
   let result;
+  let state;
   try {
-    const state = await db.getState(plugin.id, chatId);
+    state = await db.getState(plugin.id, chatId);
     const econ = await preloadEcon(db, plugin, event, day);
     try {
       result = runPlugin(QuickJS, version.code, handler, { ...event, isTest: !!isTest }, state, LIMITS, econ);
       result.stateChanged = JSON.stringify(result.state) !== JSON.stringify(state);
       checkAchievementKeys(result.actions, version.manifest);
+      checkPermissionKeys(result.actions, version.manifest);
     } catch (e) {
       if (!(e instanceof PluginError)) throw e;
       await reportPluginError(app, target, event, e);
@@ -148,6 +153,10 @@ export async function executePlugin(app, target, handler, event, { updateId, cal
     await db.finishRun(runId);
   }
   if (plugin.strikes > 0) await db.resetStrikes(plugin.id);
+
+  // Модерация (ctx.mod.mute) — отдельно от сообщений: не входит в лимит частоты.
+  const modOps = result.actions.filter((a) => a.type === 'mute');
+  result.actions = result.actions.filter((a) => a.type !== 'mute');
 
   // ---------- лимит частоты: ДО монет и состояния ----------
   // Считаем только сообщения в чат (answer — всплывашка, react — реакция, deleteByKey — удаление, не спам).
@@ -162,16 +171,37 @@ export async function executePlugin(app, target, handler, event, { updateId, cal
     return;
   }
 
+  // ---------- мут: проверки ядра ДО монет ----------
+  // Не прошли — вызов отклоняется целиком (ни монет, ни state, ни сообщений), как отказ экономики.
+  let mute = null;
+  if (modOps.length && applyEcon) {
+    const op = modOps[0];
+    const pre = await precheckMute(app, target, event, op);
+    if (!pre.ok) {
+      if (visible > 0 && !isTest) await db.refundRate(plugin.id, chatId, visible);
+      if (pre.author) await reportPluginError(app, target, event, new PluginError('permission', pre.author));
+      await notifyRejected(tg, event, callbackQuery, `${pre.user} — ничего не произошло.`);
+      return;
+    }
+    // until_date — всегда now + minutes·60 (minutes ≥ 1): Telegram считает < 30 с «навсегда»
+    mute = { op, member: pre.member, until: Math.floor(Date.now() / 1000) + op.minutes * 60 };
+  }
+
   // ---------- экономика: всё или ничего ----------
   const econOps = result.actions.filter(isEconAction);
   result.actions = result.actions.filter((a) => !isEconAction(a));
   let stateSaved = false;
   let announce = [];
   let simulation = null;
+  let restrictionId = null;
   if (econOps.length && applyEcon) {
     const r = await db.applyEconomy({
       pluginId: plugin.id, chatId, fromId: event.from?.id ?? null, day, ops: econOps,
       state: result.stateChanged ? result.state : undefined,
+      restriction: mute ? {
+        userId: mute.op.userId, until: mute.until, initiatorId: event.from.id,
+        since: Math.floor(Date.now() / 1000) - MUTE_COOLDOWN,
+      } : undefined,
     });
     if (!r.ok) {
       // Ничего не применено: ни монеты, ни состояние, ни сообщения плагина. Автору — не ошибка.
@@ -190,16 +220,29 @@ export async function executePlugin(app, target, handler, event, { updateId, cal
     }
     stateSaved = true;
     announce = r.newAchievements;
+    restrictionId = r.restrictionId ?? null;
     try {
       await checkEconAlerts(app, plugin, chatId, day, econOps);
     } catch (e) {
       console.error('econ alerts failed', plugin.name, e?.stack ?? e);
     }
-  } else if (econOps.length) {
-    simulation = await simulationText(db, event, econOps, version.manifest);
+  } else if (econOps.length || modOps.length) {
+    simulation = await simulationText(db, event, econOps, modOps, version.manifest);
   }
 
   if (result.stateChanged && !stateSaved) await db.setState(plugin.id, chatId, result.state);
+
+  // ---------- мут: после транзакции ----------
+  if (mute) {
+    // мут без строки журнала не накладываем никогда (его нельзя было бы снять при выключении плагина)
+    if (!restrictionId) throw new Error(`mute без записи в restrictions (плагин ${plugin.name})`);
+    const charged =econOps.reduce((s, o) => s + (o.type === 'charge' ? o.amount : 0), 0);
+    const ok = await applyMute(app, target, event, { ...mute, restrictionId, charged, state, newState: result });
+    if (!ok) {
+      if (callbackQuery) await safeAnswer(tg, callbackQuery.id);
+      return;
+    }
+  }
 
   let answered = false;
   for (const action of result.actions) {
@@ -283,6 +326,71 @@ function checkAchievementKeys(actions, manifest) {
   }
 }
 
+/**
+ * ctx.mod.mute() без разрешения в манифесте ЭТОЙ версии — ошибка плагина. Песочнице не доверяем:
+ * plugin.permissions мог «появиться» только при запуске, а одобрял админ манифест.
+ */
+function checkPermissionKeys(actions, manifest) {
+  const declared = manifest.permissions ?? [];
+  for (const a of actions) {
+    if (a.type === 'mute' && !declared.includes('mute')) {
+      throw new PluginError('bad_output', 'ctx.mod.mute(): разрешение mute не объявлено в plugin.permissions этой версии');
+    }
+  }
+}
+
+/**
+ * Накладывает мут после успешной транзакции (монеты + строка журнала уже записаны).
+ * Telegram отказал → строку журнала удаляем, инициатору возвращаем списанное (строка ядра
+ * «возврат: мут не удался»), state вызова откатываем (если его никто не успел поменять),
+ * сообщения плагина не отправляем, автору — отчёт.
+ * @returns {Promise<boolean>} true — мут наложен (сообщения плагина можно отправлять)
+ */
+async function applyMute(app, target, event, m) {
+  const { db, tg } = app;
+  const { plugin, version } = target;
+  const chatId = event.chat.id;
+  const { op } = m;
+  try {
+    await tg.call('restrictChatMember', {
+      chat_id: chatId, user_id: op.userId, permissions: MUTED_PERMISSIONS,
+      use_independent_chat_permissions: true, until_date: m.until,
+    });
+  } catch (e) {
+    if (!(e instanceof TelegramError)) throw e;
+    forgetBotRights(chatId);
+    if (m.restrictionId) await db.deleteRestriction(m.restrictionId);
+    if (m.charged > 0) {
+      await db.refundCoins(event.from.id, m.charged, 'возврат: мут не удался', { pluginId: plugin.id, chatId });
+    }
+    if (m.newState.stateChanged) await db.restoreState(plugin.id, chatId, m.newState.state, m.state);
+    const rights = /not enough rights|CHAT_ADMIN_REQUIRED|can't restrict|need administrator/i.test(e.description ?? '');
+    await reportPluginError(app, target, event, new PluginError('telegram',
+      `Telegram отклонил мут: ${e.description} — ${m.charged} 💰 возвращены инициатору, ctx.state откатан, сообщения плагина не отправлены` +
+      (rights ? `. ${BOT_NEEDS_RIGHTS}` : '')));
+    await notifyRejected(tg, event, null,
+      `🔇 Мут не удался${rights ? ` (${BOT_NEEDS_RIGHTS})` : ''} — ${m.charged} 💰 возвращены.`);
+    return false;
+  }
+
+  const from = event.from;
+  const fromName = (await db.getWalletNames([from.id])).get(from.id) || from.name;
+  try {
+    await tg.call('sendMessage', {
+      chat_id: chatId,
+      text: `🔇 ${memberName(m.member, op.userId)} молчит ${op.minutes} мин${op.reason ? ` — ${op.reason}` : ''} ` +
+        `(плагин ${plugin.name}, заплатил ${fromName}: ${m.charged} 💰)`,
+    });
+  } catch (e) { if (!(e instanceof TelegramError)) throw e; }
+
+  // Плагин выключили (или отозвали одобрение, сменили версию) прямо во время вызова — снимаем сразу.
+  const fresh = await db.getPlugin(plugin.id);
+  if (!fresh || fresh.disabled || fresh.live_version !== version.version || !(await db.isApproved(plugin.id, version.version))) {
+    if (m.restrictionId) await liftRestrictionById(app, m.restrictionId, 'плагин выключен во время вызова', 'plugin');
+  }
+  return true;
+}
+
 /** Telegram говорит, что бота в чате больше нет. */
 export const isLostChatError = (e) =>
   e instanceof TelegramError && /bot was kicked|not a member|chat not found/i.test(e.description ?? '');
@@ -333,32 +441,39 @@ export async function checkEconAlerts(app, plugin, chatId, day, ops) {
 }
 
 async function notifyEconFailure(tg, event, callbackQuery, text) {
+  return notifyRejected(tg, event, callbackQuery, `💸 ${text} — ничего не произошло.`, text);
+}
+
+/** Сообщить человеку, что вызов не применён: всплывашка на кнопке или ответ в чате. */
+async function notifyRejected(tg, event, callbackQuery, text, alertText = text) {
   if (callbackQuery) {
     try {
-      await tg.call('answerCallbackQuery', { callback_query_id: callbackQuery.id, text, show_alert: true });
+      await tg.call('answerCallbackQuery', { callback_query_id: callbackQuery.id, text: alertText.slice(0, 200), show_alert: true });
     } catch { /* устарело */ }
     return;
   }
   try {
     await tg.call('sendMessage', {
       chat_id: event.chat.id,
-      text: `💸 ${text} — ничего не произошло.`,
+      text,
       reply_parameters: { message_id: event.messageId, allow_sending_without_reply: true },
     });
   } catch (e) { if (!(e instanceof TelegramError)) throw e; }
 }
 
 /** Текст «что было бы» для операций экономики в личке (там они не применяются). */
-async function simulationText(db, event, ops, manifest) {
+async function simulationText(db, event, ops, modOps, manifest) {
   const fromId = event.from?.id ?? null;
   const ids = new Set();
+  const modIds = modOps.map((op) => op.userId);
   for (const op of ops) {
     if (op.type === 'charge' || op.type === 'transfer') ids.add(fromId);
     if (op.type === 'reward' || op.type === 'achieve') ids.add(op.userId);
     if (op.type === 'transfer') ids.add(op.toUserId);
   }
-  const names = await db.getWalletNames([...ids]);
-  const name = (id) => names.get(id) || (id === fromId && event.from?.name) || `id ${id}`;
+  const names = await db.getWalletNames([...ids, ...modIds]);
+  const name = (id) => names.get(id) || (id === fromId && event.from?.name) ||
+    (id === event.replyTo?.from?.id && event.replyTo.from.name) || `id ${id}`;
   const why = (op) => (op.reason ? ` (${op.reason})` : '');
   const parts = ops.map((op) => {
     switch (op.type) {
@@ -371,7 +486,12 @@ async function simulationText(db, event, ops, manifest) {
       }
     }
   });
-  let text = `🧪 Тест: монеты в личке не двигаются. Было бы: ${parts.join(', ')}`;
+  const lines = [];
+  if (parts.length) lines.push(`🧪 Тест: монеты в личке не двигаются. Было бы: ${parts.join(', ')}`);
+  for (const op of modOps) {
+    lines.push(`🧪 Было бы: 🔇 мут ${name(op.userId)} на ${op.minutes} мин${why(op)} — в личке мут только симулируется`);
+  }
+  let text = lines.join('\n');
   const missing = [...ids].filter((id) => id !== null && !names.has(id));
   if (missing.length) {
     text += `\n⚠️ В чате это не сработало бы: ${missing.map(name).join(', ')} ещё не писал(и) в чат.`;

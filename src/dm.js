@@ -4,7 +4,7 @@
 // возвращают { text, buttons }. Навигация по inline-кнопкам перерисовывает одно и то же
 // сообщение, а не плодит новые. Команды (/start, /my, …) остаются запасным входом.
 
-import { extractManifest, PluginError, LIMITS } from './sandbox.js';
+import { extractManifest, PluginError, LIMITS, permissionsLabel } from './sandbox.js';
 import { executePlugin, tickEvent } from './runtime.js';
 import { displayName, escapeHtml } from './telegram.js';
 import { findCommandConflict, syncCommands } from './registry.js';
@@ -16,6 +16,9 @@ import {
   disablePlugin, enablePlugin, deletePluginFully, emergencyDisableAll, emergencyRestore,
   REASON_ADMIN,
 } from './lifecycle.js';
+import {
+  liftPluginRestrictions, liftAllRestrictions, liftRestrictionById, onLiveVersionChanged, permissionNames,
+} from './permissions.js';
 
 // ---------- постоянная клавиатура ----------
 
@@ -174,6 +177,7 @@ async function myCardView(app, plugin) {
     (cmds ? `\n${cmds}\n` : '') +
     (m?.listen ? '\n👂 читает обычные сообщения чата\n' : '') +
     (m?.handlers?.includes('onTick') ? '\n⏱ работает по таймеру (onTick не чаще раза в 10 минут)\n' : '') +
+    (m?.permissions?.length ? `\n${permissionsLabel(m.permissions)} — ${await approvalStatusText(app, p.id, p.latest_version)}\n` : '') +
     `\n<i>Загружено версий: ${p.latest_version}. Новая версия — просто пришли файл ещё раз.</i>`;
 
   const buttons = [];
@@ -204,7 +208,7 @@ async function allListView(app) {
   }
   return {
     text: `📋 <b>Все плагины</b> (${live.length})\n\n` +
-      live.map((p) => `<b>${escapeHtml(p.name)}</b>${p.manifest.listen ? ' 👂' : ''} — ${escapeHtml(p.manifest.description)}`).join('\n'),
+      live.map((p) => `<b>${escapeHtml(p.name)}</b>${p.manifest.listen ? ' 👂' : ''}${permTag(p.manifest)} — ${escapeHtml(p.manifest.description)}`).join('\n'),
     buttons: [
       ...live.map((p) => [{ text: `🧩 ${p.name}`, callback_data: `core:info:${p.id}` }]),
       back('home', '🏠 Меню'),
@@ -222,6 +226,7 @@ async function infoView(app, plugin) {
       (cmds ? `${cmds}\n\n` : '') +
       (m.listen ? '👂 Читает обычные сообщения чата и может на них реагировать.\n\n' : '') +
       (m.handlers?.includes('onTick') ? '⏱ Срабатывает по таймеру.\n\n' : '') +
+      (m.permissions?.length ? `${permissionsLabel(m.permissions)} — опасные разрешения, одобрены админом.\n\n` : '') +
       `<i>Автор: ${escapeHtml(plugin.owner_name)} · v${plugin.live_version}</i>`,
     buttons: [back('all', '⬅️ Все плагины')],
   };
@@ -236,6 +241,7 @@ async function adminView(app) {
     buttons: [
       ...all.map((p) => [{ text: `${p.disabled ? '⛔' : p.live_version ? '🟢' : '🧪'} ${p.name} · ${p.owner_name}`.slice(0, 64), callback_data: `core:adm:${p.id}` }]),
       [{ text: '💰 Экономика', callback_data: 'core:eco' }, { text: '💬 Разрешённые чаты', callback_data: 'core:chats' }],
+      [{ text: '🔇 Активные ограничения', callback_data: 'core:mutes' }],
       [{ text: '🚨 Выключить ВСЕ плагины', callback_data: 'core:panic' }],
       [{ text: '♻️ Включить обратно выключенные аварийно', callback_data: 'core:unpanic' }],
       back('home', '🏠 Меню'),
@@ -256,7 +262,9 @@ async function adminCardView(app, p) {
   const top = s.top.length
     ? s.top.map((r, i) => `${i + 1}. ${escapeHtml(r.name || String(r.user_id))}${r.user_id === p.owner_id ? ' (автор)' : ''} — ${r.total}`).join('\n')
     : 'пока никому';
+  const permText = await adminPermText(app, p);
   const text = `⚙️ <b>${escapeHtml(p.name)}</b>\nАвтор: ${escapeHtml(p.owner_name)} (<code>${p.owner_id}</code>)\n${statusLine(p)}` +
+    permText +
     (p.econ_frozen ? '\n🧊 <b>Экономика заморожена</b> — вызовы с монетами и ачивками не применяются' : '') +
     `\n\n💰 <b>Начислено плагином</b> (reward)\nсегодня: ${s.today} · 7 дней: ${s.week} · всего: ${s.total}` +
     `\nавтору: ${s.author}${s.reversed ? ` · уже откачено: ${s.reversed}` : ''}` +
@@ -270,6 +278,146 @@ async function adminCardView(app, p) {
         : { text: '🧊 Заморозить экономику плагина', callback_data: `core:admefz:${p.id}` }],
       [{ text: '↩️ Откатить начисления: 24ч', callback_data: `core:admcb:${p.id}:24` },
         { text: '↩️ … за всё время', callback_data: `core:admcb:${p.id}:all` }],
+      ...(await app.db.hasApprovals(p.id) ? [[{ text: '🔒 Отозвать разрешения', callback_data: `core:aprv:${p.id}` }]] : []),
+      back('adm', '⬅️ Админка'),
+    ],
+  };
+}
+
+// ---------- опасные разрешения: одобрение админом, активные ограничения ----------
+
+/** « 🔒 мут» для списков плагинов. */
+const permTag = (m) => (m.permissions?.length ? ` ${permissionsLabel(m.permissions)}` : '');
+
+/** Статус одобрения версии для карточки автора. */
+async function approvalStatusText(app, pluginId, version) {
+  const a = await app.db.getApproval(pluginId, version);
+  switch (a?.status) {
+    case 'approved': return `одобрено админом для v${version} ✅`;
+    case 'pending': return `v${version} ждёт одобрения админа ⏳`;
+    case 'rejected': return `админ отклонил v${version} ❌`;
+    case 'revoked': return `админ отозвал разрешения v${version} — отправь на одобрение заново`;
+    default: return `v${version} нужно одобрение админа перед выкаткой`;
+  }
+}
+
+/** Строки про разрешения в админской карточке плагина. */
+async function adminPermText(app, p) {
+  const versions = [...new Set([p.live_version, p.latest_version].filter(Boolean))];
+  const lines = [];
+  for (const v of versions) {
+    const ver = await app.db.getVersion(p.id, v);
+    if (!ver?.manifest.permissions?.length) continue;
+    const a = await app.db.getApproval(p.id, v);
+    const st = { approved: 'одобрено ✅', pending: 'ждёт одобрения ⏳', rejected: 'отклонено ❌', revoked: 'отозвано' }[a?.status] ?? 'не одобрено';
+    lines.push(`${permissionsLabel(ver.manifest.permissions)} · v${v}${v === p.live_version ? ' (в чате)' : ''}: ${st}`);
+  }
+  const active = (await app.db.activeRestrictions({ pluginId: p.id })).length;
+  if (active) lines.push(`🔇 активных мутов: ${active}`);
+  return lines.length ? `\n${lines.join('\n')}` : '';
+}
+
+/** Экран «нужно одобрение админа» при выкатке версии с разрешениями. */
+async function approvalView(app, plugin, ver) {
+  const a = await app.db.getApproval(plugin.id, ver.version);
+  const pending = a?.status === 'pending';
+  return {
+    text: `🔒 <b>Нужно одобрение админа</b>\n\n` +
+      `v${ver.version} плагина <b>${escapeHtml(plugin.name)}</b> просит опасные разрешения: ` +
+      `<b>${escapeHtml(permissionNames(ver.manifest.permissions))}</b>. Выкатить такую версию можно только после ` +
+      'одобрения админом (каждая версия одобряется отдельно). В личке мут только симулируется.\n\n' +
+      (pending ? '⏳ Заявка отправлена — ждём решения админа.'
+        : a?.status === 'rejected' ? '❌ Админ отклонил эту версию. Можно исправить и отправить новую — или попросить ещё раз.'
+          : a?.status === 'revoked' ? 'Админ отозвал разрешения. Можно отправить на одобрение заново.'
+            : 'Отправь версию админу — он посмотрит код и решит.'),
+    buttons: [
+      ...(pending ? [] : [[{ text: '📨 Отправить на одобрение', callback_data: `core:preq:${plugin.id}:${ver.version}` }]]),
+      back(`my:${plugin.id}`, '⬅️ К плагину'),
+    ],
+  };
+}
+
+const PREVIEW_LINES = 60;
+
+/** Автор просит одобрить разрешения версии: админу — код документом и кнопки. */
+async function requestApproval(app, query, answer, plugin, version) {
+  const ver = await app.db.getVersion(plugin.id, version);
+  if (!ver) return answer('Версия не найдена', true);
+  const perms = ver.manifest.permissions ?? [];
+  if (!perms.length) return answer('Этой версии одобрение не нужно', true);
+  if (!app.env.ADMIN_ID) return answer('Админ платформы не настроен', true);
+  if (await app.db.isApproved(plugin.id, version)) return answer('Уже одобрено — можно выкатывать', true);
+  if (!(await app.db.requestApproval(plugin.id, version, perms))) return answer('Заявка уже отправлена — ждём админа', true);
+
+  const info = `🔒 <b>Заявка на опасные разрешения</b>\n\n` +
+    `Плагин: <b>${escapeHtml(plugin.name)}</b> v${version}\n` +
+    `Автор: ${escapeHtml(plugin.owner_name)} (<code>${plugin.owner_id}</code>)\n` +
+    `Разрешения: <b>${escapeHtml(permissionNames(perms))}</b>\n` +
+    `Описание: ${escapeHtml(ver.manifest.description)}\n\n` +
+    '<i>Код — во вложении. Ядро в любом случае требует плату ≥ 50 с инициатора, мут ≤ 10 мин, кулдаун цели 1 ч, ' +
+    'не трогает админов; выключение плагина снимает все муты.</i>';
+  const reply_markup = inline([[
+    { text: `✅ Одобрить v${version}`, callback_data: `core:apok:${plugin.id}:${version}` },
+    { text: '❌ Отклонить', callback_data: `core:apno:${plugin.id}:${version}` },
+  ]]);
+  try {
+    await app.tg.callMultipart('sendDocument', {
+      chat_id: String(app.env.ADMIN_ID), caption: info.slice(0, 1024), parse_mode: 'HTML', reply_markup,
+    }, { document: { name: `${plugin.name}_v${version}.js`, content: ver.code } });
+  } catch {
+    // документ не ушёл — превью кода текстом
+    const lines = ver.code.split('\n');
+    const preview = lines.slice(0, PREVIEW_LINES).join('\n') + (lines.length > PREVIEW_LINES ? `\n… (ещё ${lines.length - PREVIEW_LINES} строк)` : '');
+    await send(app, app.env.ADMIN_ID, `${info}\n\n<pre>${escapeHtml(preview).slice(0, 3000)}</pre>`, { reply_markup });
+  }
+  await answer('📨 Отправлено админу');
+  return redraw(app, query, await approvalView(app, plugin, ver));
+}
+
+/** Админ одобрил / отклонил версию (кнопки под заявкой). */
+async function decideApproval(app, query, answer, p, version, approve) {
+  const ver = await app.db.getVersion(p.id, version);
+  if (!ver) return answer('Этой версии уже нет', true);
+  const perms = ver.manifest.permissions ?? [];
+  const changed = await app.db.decideApproval(p.id, version, approve ? 'approved' : 'rejected', perms);
+  if (changed) {
+    if (approve) {
+      try {
+        await send(app, p.owner_id,
+          `✅ Админ одобрил разрешения (${escapeHtml(permissionNames(perms))}) для <b>${escapeHtml(p.name)}</b> v${version}. Можно выкатывать.`,
+          { reply_markup: inline([[{ text: `🚀 Выкатить v${version} в чат`, callback_data: `core:pub:${p.id}:${version}` }]]) });
+      } catch { /* автор закрыл личку */ }
+    } else {
+      await dmQuiet(app, p.owner_id, `❌ Админ отклонил разрешения (${permissionNames(perms)}) для «${p.name}» v${version}.`);
+      // отклонил версию, которая уже в чате (после отзыва и повторной заявки) — снимаем её муты
+      if (p.live_version === version) await liftPluginRestrictions(app, p.id, 'админ отклонил разрешения');
+    }
+  }
+  await answer(approve ? `✅ Одобрено v${version}` : `❌ Отклонено v${version}`);
+  try {
+    await app.tg.call('editMessageReplyMarkup', {
+      chat_id: query.message.chat.id, message_id: query.message.message_id,
+      reply_markup: inline([[{ text: `${approve ? '✅ Одобрено' : '❌ Отклонено'} v${version} · к плагину`, callback_data: `core:adm:${p.id}` }]]),
+    });
+  } catch { /* сообщение устарело */ }
+}
+
+/** «🔇 Активные ограничения»: все действующие муты от плагинов. */
+async function mutesView(app) {
+  const rows = await app.db.activeRestrictions();
+  const shown = rows.slice(0, 20);
+  const who = (r) => r.user_name || String(r.user_id);
+  return {
+    text: rows.length
+      ? `🔇 <b>Активные ограничения</b> (${rows.length})\n\n` +
+        shown.map((r) => `• ${escapeHtml(who(r))} — до ${fmtMsk(r.until)} · ${escapeHtml(r.plugin_name ?? `#${r.plugin_id}`)} · ` +
+          `${escapeHtml(r.chat_title ?? String(r.chat_id))}`).join('\n') +
+        (rows.length > shown.length ? '\n…' : '') +
+        '\n\n<i>Снятие возвращает человеку права чата по умолчанию.</i>'
+      : '🔇 <b>Активные ограничения</b>\n\nСейчас никто не замучен плагинами.',
+    buttons: [
+      ...shown.map((r) => [{ text: `🔊 Снять: ${who(r)} (${r.plugin_name ?? r.plugin_id})`.slice(0, 64), callback_data: `core:unm:${r.id}` }]),
+      ...(rows.length ? [[{ text: '🔊 Снять все', callback_data: 'core:unmall' }]] : []),
       back('adm', '⬅️ Админка'),
     ],
   };
@@ -406,7 +554,8 @@ async function chatsView(app) {
 
 // ---------- входы: команды, кнопки клавиатуры, inline-кнопки ----------
 
-const ADMIN_ACTIONS = ['adm', 'admon', 'admoff', 'chats', 'panic', 'panicok', 'unpanic', 'admefz', 'admeuf', 'admcb', 'admcbok'];
+const ADMIN_ACTIONS = ['adm', 'admon', 'admoff', 'chats', 'panic', 'panicok', 'unpanic', 'admefz', 'admeuf', 'admcb', 'admcbok',
+  'apok', 'apno', 'aprv', 'mutes', 'unm', 'unmall'];
 const ECO_ACTIONS = ['eco', 'ecu', 'ecadj', 'ecfz', 'ecuf'];
 
 /**
@@ -492,6 +641,10 @@ export async function handlePrivateCore(app, message, cmd) {
       return show(app, chatId, await chatsView(app));
     case 'allowchat':
       return send(app, chatId, 'Эту команду админ пишет <b>в группе</b>, которую нужно разрешить.');
+    case 'unmute':
+      return send(app, chatId, isAdmin(app, userId)
+        ? '<code>/unmute</code> — в группе, ответом на сообщение человека. Все активные муты — ⚙️ Админка → 🔇 Активные ограничения.'
+        : 'Только для админа.');
   }
 }
 
@@ -558,11 +711,31 @@ export async function handleCoreCallback(app, query, updateId) {
       return redraw(app, query, await adminView(app));
     }
     if (action === 'adm' && !idStr) { await answer(); return redraw(app, query, await adminView(app)); }
+    if (action === 'mutes') { await answer(); return redraw(app, query, await mutesView(app)); }
+    if (action === 'unm' || action === 'unmall') {
+      if (action === 'unmall') {
+        const r = await liftAllRestrictions(app, 'админ: снять все');
+        await answer(r.failed.length ? `Снято: ${r.lifted.length}, не удалось: ${r.failed.length}` : `🔊 Снято: ${r.lifted.length}`);
+      } else {
+        const ok = await liftRestrictionById(app, Number(idStr), 'админ: снять');
+        await answer(ok === null ? 'Уже не активно' : ok ? '🔊 Снято' : 'Не удалось — подробности в личке');
+      }
+      return redraw(app, query, await mutesView(app));
+    }
     const p = await app.db.getPlugin(Number(idStr));
     if (!p) return answer('Плагин не найден');
+    if (action === 'apok' || action === 'apno') return decideApproval(app, query, answer, p, Number(verStr), action === 'apok');
     if (action === 'admoff' || action === 'admon') {
       await adminSetDisabled(app, p, action === 'admoff');
       await answer(action === 'admoff' ? '⛔ Выключен' : '▶️ Включён');
+    } else if (action === 'aprv') {
+      const n = await app.db.revokeApprovals(p.id);
+      const r = await liftPluginRestrictions(app, p.id, 'админ отозвал разрешения');
+      if (n) {
+        await dmQuiet(app, p.owner_id, `🔒 Админ отозвал опасные разрешения твоего плагина «${p.name}»: мут больше не работает` +
+          `${r.lifted.length ? `, активные муты (${r.lifted.length}) сняты` : ''}. Чтобы вернуть — отправь версию на одобрение заново.`);
+      }
+      await answer(n ? `🔒 Разрешения отозваны${r.lifted.length ? `, снято мутов: ${r.lifted.length}` : ''}` : 'Нечего отзывать');
     } else if (action === 'admefz' || action === 'admeuf') {
       const freeze = action === 'admefz';
       if (await app.db.setPluginEconFrozen(p.id, freeze)) {
@@ -614,19 +787,32 @@ export async function handleCoreCallback(app, query, updateId) {
       const ver = await app.db.getVersion(plugin.id, version);
       if (!ver) return answer('Версия не найдена', true);
       if (plugin.disabled) return answer('Плагин выключен — сначала включи его', true);
+      // Опасные разрешения: выкатить можно только версию, одобренную админом.
+      if (ver.manifest.permissions?.length && !(await app.db.isApproved(plugin.id, version))) {
+        await answer('🔒 Нужно одобрение админа', true);
+        return redraw(app, query, await approvalView(app, plugin, ver));
+      }
       const conflict = await findCommandConflict(app.db, ver.manifest, plugin.name);
       if (conflict) return answer(conflict, true);
       await app.db.setLiveVersion(plugin.id, version);
+      await onLiveVersionChanged(app, plugin.id, version);
       await syncCommands(app.tg, app.db);
       return showCard(`🚀 v${version} в чате!`);
     }
+    case 'preq':
+      return requestApproval(app, query, answer, plugin, Number(verStr) || plugin.latest_version);
     case 'rb': {
       for (let v = plugin.live_version - 1; v >= 1; v--) {
-        if (await app.db.getVersion(plugin.id, v)) {
-          await app.db.setLiveVersion(plugin.id, v);
-          await syncCommands(app.tg, app.db);
-          return showCard(`↩️ В чате теперь v${v}`);
+        const old = await app.db.getVersion(plugin.id, v);
+        if (!old) continue;
+        if (old.manifest.permissions?.length && !(await app.db.isApproved(plugin.id, v))) {
+          return answer(`v${v} просит опасные разрешения (${permissionNames(old.manifest.permissions)}) и не одобрена админом — ` +
+            'откатить на неё нельзя. Выключи плагин или выкати другую версию.', true);
         }
+        await app.db.setLiveVersion(plugin.id, v);
+        await onLiveVersionChanged(app, plugin.id, v);
+        await syncCommands(app.tg, app.db);
+        return showCard(`↩️ В чате теперь v${v}`);
       }
       return answer('Нет более старой версии', true);
     }
@@ -737,6 +923,10 @@ export async function handleUpload(app, message) {
     `✅ <b>${escapeHtml(manifest.name)}</b> v${version} загружен.\n\n` +
     `Он уже работает <b>у тебя в личке</b> — попробуй (${escapeHtml(how)}).` +
     (plugin.disabled ? '\n\n⚠️ Плагин сейчас выключен — включи его в карточке.' : '') +
+    (manifest.permissions.length
+      ? `\n\n${permissionsLabel(manifest.permissions)}: опасные разрешения. В личке они только симулируются; ` +
+        'выкатить эту версию можно после одобрения админом (кнопка появится при выкатке).'
+      : '') +
     '\n\nКогда всё ок — выкатывай в чат.',
     { reply_markup: inline([
       ...(plugin.disabled ? [] : [[{ text: `🚀 Выкатить v${version} в чат`, callback_data: `core:pub:${plugin.id}:${version}` }]]),
@@ -790,11 +980,13 @@ export async function pluginsListText(app) {
   }
   const lines = live.map((p) => {
     const cmds = Object.entries(p.manifest.commands).map(([c, d]) => `  /${c} — ${escapeHtml(d)}`).join('\n');
-    return `🧩 <b>${escapeHtml(p.name)}</b>${p.manifest.listen ? ' 👂' : ''} — ${escapeHtml(p.manifest.description)}\n` +
+    return `🧩 <b>${escapeHtml(p.name)}</b>${p.manifest.listen ? ' 👂' : ''}${permTag(p.manifest)} — ${escapeHtml(p.manifest.description)}\n` +
       `<i>автор: ${escapeHtml(p.owner_name)}</i>${cmds ? '\n' + cmds : ''}`;
   });
   return {
-    text: `<b>Плагины</b> (${live.length})\n\n${lines.join('\n\n')}\n\n👂 — читает обычные сообщения чата.\nСвой плагин: напиши мне в личку`,
+    text: `<b>Плагины</b> (${live.length})\n\n${lines.join('\n\n')}\n\n👂 — читает обычные сообщения чата.` +
+      (live.some((p) => p.manifest.permissions?.length) ? '\n🔒 — опасные разрешения (одобрены админом; админ может выключить плагин в любой момент — все муты снимутся).' : '') +
+      '\nСвой плагин: напиши мне в личку',
     parse_mode: 'HTML',
   };
 }

@@ -124,6 +124,8 @@ export function createDb(d1) {
       d1.prepare('DELETE FROM plugin_messages WHERE plugin_id = ?').bind(id),
       d1.prepare('DELETE FROM runs WHERE plugin_id = ?').bind(id),
       d1.prepare('DELETE FROM admin_alerts WHERE plugin_id = ?').bind(id),
+      d1.prepare('DELETE FROM plugin_approvals WHERE plugin_id = ?').bind(id),
+      // журнал ограничений остаётся (история и кулдаун целей); активные сняты в disablePlugin
       d1.prepare('DELETE FROM plugins WHERE id = ?').bind(id),
     ]),
 
@@ -328,7 +330,7 @@ export function createDb(d1) {
      * @returns {Promise<{ ok: boolean, reason?: 'insufficient'|'no_wallet'|'frozen'|'plugin_frozen',
      *   missing?: number[], frozen?: number[], newAchievements: Array<{userId:number, key:string}> }>}
      */
-    async applyEconomy({ pluginId, chatId, fromId, day, ops, state }) {
+    async applyEconomy({ pluginId, chatId, fromId, day, ops, state, restriction }) {
       const t = now();
       const touched = new Set();
       const coinIds = new Set(); // через чьи кошельки идут монеты (для заморозки)
@@ -415,6 +417,21 @@ export function createDb(d1) {
         );
         guarded = true;
       }
+      // Мут (ctx.mod.mute): строка журнала ограничений в той же транзакции. Предохранитель — кулдаун цели:
+      // ни одного ограничения на неё в этом чате с `since` и ни одного активного. Два параллельных мута
+      // одной цели не пройдут оба.
+      let restrictionIdx = -1;
+      if (restriction) {
+        const r = restriction;
+        stmts.push(d1.prepare(`INSERT INTO econ_guard (ok) SELECT COUNT(*) = 0 FROM restrictions
+            WHERE chat_id = ? AND user_id = ? AND (created_at > ? OR (lifted_at IS NULL AND until > ?))`)
+          .bind(chatId, r.userId, r.since, t));
+        guarded = true;
+        restrictionIdx = stmts.length;
+        stmts.push(d1.prepare(`INSERT INTO restrictions (plugin_id, chat_id, user_id, kind, until, created_at, initiator_id)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          .bind(pluginId, chatId, r.userId, r.kind ?? 'mute', r.until, t, r.initiatorId ?? null));
+      }
       if (guarded) stmts.push(d1.prepare('DELETE FROM econ_guard'));
       if (state !== undefined && pluginId !== null) stmts.push(setStateStmt(pluginId, chatId, state));
       if (!stmts.length) return { ok: true, newAchievements: [] };
@@ -429,13 +446,122 @@ export function createDb(d1) {
         if (await pluginFrozen()) return fail('plugin_frozen');
         const frozen = await frozenAmong();
         if (frozen.length) return fail('frozen', { frozen });
+        if (restriction && await this.restrictionBlocked(chatId, restriction.userId, restriction.since)) {
+          return fail('mute_cooldown');
+        }
         return fail('insufficient');
       }
       const newAchievements = achieveIdx
         .filter(([i]) => res[i]?.meta?.changes > 0)
         .map(([, op]) => ({ userId: op.userId, key: op.key }));
-      return { ok: true, newAchievements };
+      const out = { ok: true, newAchievements };
+      if (restrictionIdx >= 0) out.restrictionId = res[restrictionIdx].meta.last_row_id;
+      return out;
     },
+
+    /**
+     * Возврат монет ядром (например, мут не удался после списания). actor = 'core', op = 'refund'.
+     * Работает и для замороженного кошелька (это исправление ошибки, а не доход).
+     * @returns {Promise<boolean>} false — кошелька нет
+     */
+    async refundCoins(userId, amount, reason, { pluginId = null, chatId = null } = {}) {
+      const t = now();
+      const res = await d1.batch([
+        d1.prepare('UPDATE wallets SET balance = balance + ?, updated_at = ? WHERE user_id = ?').bind(amount, t, userId),
+        d1.prepare(`INSERT INTO coin_ledger (user_id, delta, balance_after, plugin_id, chat_id, reason, created_at, actor, op)
+                    SELECT user_id, ?, balance, ?, ?, ?, ?, 'core', 'refund' FROM wallets WHERE user_id = ?`)
+          .bind(amount, pluginId, chatId, reason, t, userId),
+      ]);
+      return res[0].meta.changes > 0;
+    },
+
+    /**
+     * Сохранить state обратно, только если в базе всё ещё `expected` (compare-and-set):
+     * откат state вызова, если параллельный вызов его уже не поменял.
+     */
+    async restoreState(pluginId, chatId, expected, previous) {
+      const r = await run('UPDATE plugin_state SET data = ?, updated_at = ? WHERE plugin_id = ? AND chat_id = ? AND data = ?',
+        JSON.stringify(previous), now(), pluginId, chatId, JSON.stringify(expected));
+      return r.meta.changes > 0;
+    },
+
+    // ---------- опасные разрешения: одобрение версий админом ----------
+    // Строка: { plugin_id, version, permissions (JSON), status, requested_at, decided_at }.
+
+    getApproval: (pluginId, version) =>
+      one('SELECT * FROM plugin_approvals WHERE plugin_id = ? AND version = ?', pluginId, version),
+    /** Одобрены ли разрешения этой версии (и не отозваны). */
+    isApproved: async (pluginId, version) =>
+      !!(await one("SELECT 1 AS x FROM plugin_approvals WHERE plugin_id = ? AND version = ? AND status = 'approved'",
+        pluginId, version)),
+    /** Есть ли у плагина хоть одна одобренная версия. */
+    hasApprovals: async (pluginId) =>
+      !!(await one("SELECT 1 AS x FROM plugin_approvals WHERE plugin_id = ? AND status = 'approved'", pluginId)),
+    /**
+     * Заявка автора на одобрение версии. Ставит 'pending' (кроме уже одобренной версии).
+     * @returns {Promise<boolean>} true — заявка новая (не была уже pending/approved)
+     */
+    async requestApproval(pluginId, version, permissions) {
+      const r = await run(`
+        INSERT INTO plugin_approvals (plugin_id, version, permissions, status, requested_at) VALUES (?, ?, ?, 'pending', ?)
+        ON CONFLICT (plugin_id, version) DO UPDATE SET status = 'pending', permissions = excluded.permissions,
+          requested_at = excluded.requested_at, decided_at = NULL
+        WHERE plugin_approvals.status NOT IN ('pending', 'approved')`,
+      pluginId, version, JSON.stringify(permissions), now());
+      return r.meta.changes > 0;
+    },
+    /**
+     * Решение админа по версии: 'approved' | 'rejected'.
+     * @returns {Promise<boolean>} true — статус изменился сейчас
+     */
+    async decideApproval(pluginId, version, status, permissions) {
+      const t = now();
+      const r = await run(`
+        INSERT INTO plugin_approvals (plugin_id, version, permissions, status, requested_at, decided_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (plugin_id, version) DO UPDATE SET status = excluded.status, decided_at = excluded.decided_at,
+          permissions = excluded.permissions
+        WHERE plugin_approvals.status <> excluded.status`,
+      pluginId, version, JSON.stringify(permissions), status, t, t);
+      return r.meta.changes > 0;
+    },
+    /** Отозвать все одобрения плагина. @returns {Promise<number>} сколько версий отозвано */
+    async revokeApprovals(pluginId) {
+      const r = await run("UPDATE plugin_approvals SET status = 'revoked', decided_at = ? WHERE plugin_id = ? AND status = 'approved'",
+        now(), pluginId);
+      return r.meta.changes;
+    },
+
+    // ---------- опасные разрешения: журнал ограничений (мутов) ----------
+    // Строка: { id, plugin_id, chat_id, user_id, kind, until, created_at, lifted_at, lifted_reason, initiator_id }.
+
+    /**
+     * Активные ограничения (не сняты и не истекли), с именами плагина и человека.
+     * @param {{pluginId?:number, chatId?:number, userId?:number}} [f]
+     */
+    activeRestrictions({ pluginId = null, chatId = null, userId = null } = {}) {
+      return all(`
+        SELECT r.*, p.name AS plugin_name, w.name AS user_name, c.title AS chat_title
+        FROM restrictions r
+        LEFT JOIN plugins p ON p.id = r.plugin_id
+        LEFT JOIN wallets w ON w.user_id = r.user_id
+        LEFT JOIN allowed_chats c ON c.chat_id = r.chat_id
+        WHERE r.lifted_at IS NULL AND r.until > ?
+          AND (? IS NULL OR r.plugin_id = ?) AND (? IS NULL OR r.chat_id = ?) AND (? IS NULL OR r.user_id = ?)
+        ORDER BY r.id`, now(), pluginId, pluginId, chatId, chatId, userId, userId);
+    },
+    getRestriction: (id) => one('SELECT * FROM restrictions WHERE id = ?', id),
+    /** Цель в кулдауне: было ограничение с `since` или есть активное. */
+    restrictionBlocked: async (chatId, userId, since) =>
+      !!(await one(`SELECT 1 AS x FROM restrictions WHERE chat_id = ? AND user_id = ?
+                    AND (created_at > ? OR (lifted_at IS NULL AND until > ?))`, chatId, userId, since, now())),
+    /** @returns {Promise<boolean>} true — отмечено снятым сейчас */
+    async markRestrictionLifted(id, reason) {
+      const r = await run('UPDATE restrictions SET lifted_at = ?, lifted_reason = ? WHERE id = ? AND lifted_at IS NULL',
+        now(), reason, id);
+      return r.meta.changes > 0;
+    },
+    /** Мут не удалось наложить — строки как будто и не было (кулдаун цели не включается). */
+    deleteRestriction: (id) => run('DELETE FROM restrictions WHERE id = ?', id),
 
     // ---------- экономика: для интерфейса (/profile, /top) ----------
 

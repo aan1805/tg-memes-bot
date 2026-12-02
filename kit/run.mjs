@@ -26,7 +26,7 @@
 
 import { readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import {
-  getQuickJS, runPlugin, extractManifest, PluginError, LIMITS, RESERVED_COMMANDS, NOT_RATED_ACTIONS,
+  getQuickJS, runPlugin, extractManifest, PluginError, LIMITS, RESERVED_COMMANDS, NOT_RATED_ACTIONS, MOD_ACTIONS, permissionsLabel,
 } from './sandbox.js';
 
 const args = process.argv.slice(2);
@@ -103,6 +103,10 @@ if (manifestOnly) {
   if (ach.length) {
     console.log('\n🏆 ачивки:');
     for (const [k, a] of ach) console.log(`   ${a.emoji} ${k} — ${a.title}${a.description ? `: ${a.description}` : ''}`);
+  }
+  if (manifest.permissions.length) {
+    console.log(`\n${permissionsLabel(manifest.permissions)} — опасные разрешения: выкатить версию в чат можно только после ` +
+      'одобрения админом (каждую версию отдельно). Подробности — «Опасные разрешения (мут)» в AGENTS.md.');
   }
   process.exit(0);
 }
@@ -216,7 +220,8 @@ try {
 console.log(`✅ ${handler} — ${ms} мс, бюджет вычислений: ${r.interrupts}/${LIMITS.maxInterrupts}\n`);
 
 // ---------- лимит частоты: как в боте, ДО монет и состояния ----------
-const visible = r.actions.filter((a) => !ECON_TYPES.includes(a.type) && !NOT_RATED_ACTIONS.includes(a.type)).length;
+const visible = r.actions.filter((a) => !ECON_TYPES.includes(a.type) && !MOD_ACTIONS.includes(a.type) &&
+  !NOT_RATED_ACTIONS.includes(a.type)).length;
 const minute = Math.floor(Date.now() / 60000);
 if (!isPrivate && visible > 0) {
   const rate = allState._rate[key]?.window === minute ? allState._rate[key] : { window: minute, count: 0 };
@@ -270,6 +275,21 @@ for (const a of econOps) {
   }
 }
 allState[key] = r.state;
+
+// ---------- мут (ctx.mod.mute): только симуляция ----------
+// Песочница уже проверила: разрешение объявлено (иначе mute() вернул false и операции нет), не себя,
+// minutes 1..10, не в onTick, один мут за вызов, charge ≥ 50 с инициатора в том же вызове.
+for (const a of r.actions.filter((x) => MOD_ACTIONS.includes(x.type))) {
+  const why = a.reason ? ` — ${a.reason}` : '';
+  if (isPrivate) {
+    console.log(`🧪 Было бы: 🔇 мут ${a.userId} на ${a.minutes} мин${why} (в личке бот мут только симулирует)`);
+  } else {
+    console.log(`🔇 мут ${a.userId} на ${a.minutes} мин (симуляция)${why}`);
+    console.log('   В боте ещё проверят: версия одобрена админом, у бота права «Блокировка участников», цель — не админ\n' +
+      '   чата/платформы и не бот, не замучена и не мутилась в этом чате последний час. Не прошло — вызов\n' +
+      '   отклоняется целиком (ни монет, ни ctx.state, ни сообщений). Объявление «🔇 … молчит N мин» бот пишет сам.');
+  }
+}
 
 // ---------- сообщения ----------
 const keys = (allState._keys[key] ??= {});

@@ -37,7 +37,27 @@ export const LIMITS = Object.freeze({
   // медиа (ctx.sendPhoto / sendAnimation / sendSticker)
   maxCaptionLength: 1024,         // подпись к фото/GIF (лимит Telegram)
   maxMediaUrlLength: 500,         // https-ссылка на файл
+  // опасные разрешения (ctx.mod, plugin.permissions)
+  maxModOps: 1,                   // модераторских операций (ctx.mod.*) за вызов (не входят в maxActions)
+  maxMuteMinutes: 10,             // мут: целое 1..10 минут
+  muteMinCharge: 50,              // мут: в том же вызове charge с инициатора — не меньше
 });
+
+/**
+ * Опасные разрешения: plugin.permissions = ['mute']. Выкатить версию с разрешениями можно только
+ * после одобрения админом (ядро). Значение — короткая подпись для карточек плагина («🔒 мут»).
+ */
+export const PERMISSIONS = Object.freeze({
+  mute: 'мут',
+});
+
+/** «🔒 мут» для списка разрешений манифеста (пустая строка — разрешений нет). */
+export function permissionsLabel(perms) {
+  return Array.isArray(perms) && perms.length ? `🔒 ${perms.map((p) => PERMISSIONS[p] ?? p).join(', ')}` : '';
+}
+
+/** Модераторские операции ctx.mod.* среди действий плагина. */
+export const MOD_ACTIONS = ['mute'];
 
 export const NAME_RE = /^[a-z][a-z0-9_]{1,23}$/;
 export const COMMAND_RE = /^[a-z][a-z0-9_]{0,31}$/;
@@ -61,6 +81,7 @@ export const RESERVED_COMMANDS = Object.freeze({
   top: 'Самые богатые',
   give: 'Перевести монеты (ответом на сообщение)',
   vote_off: 'Голосование за отключение плагина',
+  unmute: 'Админ: снять мут от плагинов (ответом на сообщение)',
   kit: 'Стартовый набор для создания плагина',
   my: 'Мои плагины',
   whoami: 'Мой Telegram ID',
@@ -244,7 +265,8 @@ const RUNNER = `
     return JSON.stringify({
       manifest: {
         name: plugin.name, description: plugin.description,
-        commands: plugin.commands, listen: plugin.listen, achievements: plugin.achievements, handlers,
+        commands: plugin.commands, listen: plugin.listen, achievements: plugin.achievements,
+        permissions: plugin.permissions, handlers,
       },
       logs,
     });
@@ -328,6 +350,27 @@ const RUNNER = `
     return true;
   };
 
+  // ---- модерация (опасные разрешения) ----
+  // true — операция записана; настоящие проверки (одобрение админа, цена, цель, права бота) — в ядре.
+  const permissions = Array.isArray(plugin.permissions) ? plugin.permissions : [];
+  let modOps = 0;
+  const mod = Object.freeze({
+    mute(userId, minutes, reason) {
+      const fn = 'ctx.mod.mute()';
+      noTick(fn, 'мут — только в ответ на действие человека (onCommand, onCallback, onMessage)');
+      checkUser(fn, userId);
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > ${LIMITS.maxMuteMinutes}) {
+        throw new TypeError(fn + ': minutes — целое число от 1 до ${LIMITS.maxMuteMinutes}');
+      }
+      reason = checkReason(fn, reason);
+      if (!permissions.includes('mute')) return false;
+      if (fromId === null || userId === fromId) return false;
+      if (++modOps > ${LIMITS.maxModOps}) throw new Error(fn + ': не больше ${LIMITS.maxModOps} мута за вызов');
+      actions.push({ type: 'mute', userId, minutes, reason });
+      return true;
+    },
+  });
+
   const ctx = {
     event,
     state: input.state,
@@ -357,6 +400,7 @@ const RUNNER = `
     },
     coins,
     achieve,
+    mod,
     log,
   };
   Object.freeze(event);
@@ -462,7 +506,23 @@ export function validateManifest(m) {
     fail('Плагин должен объявить commands, listen: true и/или onTick(ctx)');
   }
   const achievements = validateAchievements(m.achievements, fail);
-  return { name: m.name, description: m.description.trim(), commands, listen, achievements, handlers };
+  const permissions = validatePermissions(m.permissions, fail);
+  return { name: m.name, description: m.description.trim(), commands, listen, achievements, permissions, handlers };
+}
+
+function validatePermissions(p, fail) {
+  if (p === undefined) return [];
+  const known = Object.keys(PERMISSIONS).join(', ');
+  if (!Array.isArray(p)) fail(`plugin.permissions: массив разрешений, например ['mute'] (известные: ${known})`);
+  const out = [];
+  for (const x of p) {
+    if (typeof x !== 'string' || !Object.hasOwn(PERMISSIONS, x)) {
+      fail(`plugin.permissions: неизвестное разрешение «${String(x).slice(0, 30)}» (известные: ${known})`);
+    }
+    if (out.includes(x)) fail(`plugin.permissions: «${x}» указано дважды`);
+    out.push(x);
+  }
+  return out;
 }
 
 function validateAchievements(a, fail) {
@@ -502,7 +562,8 @@ function validateAchievements(a, fail) {
  *   ({type:'photo'|'animation', file, caption, html, replyTo, buttons, key} | {type:'sticker', file, replyTo, buttons, key}),
  *   реакция ({type:'react', emoji}) и операции экономики
  *   ({type:'charge',amount,reason} | {type:'reward',userId,amount,reason} |
- *    {type:'transfer',toUserId,amount,reason} | {type:'achieve',userId,key}).
+ *    {type:'transfer',toUserId,amount,reason} | {type:'achieve',userId,key}),
+ *   модерация ({type:'mute', userId, minutes, reason} — не больше одной, только вместе с charge ≥ muteMinCharge).
  */
 export function runPlugin(QuickJS, code, handler, event, state, limits = LIMITS, econ = { balance: 0, budgetLeft: 0 }) {
   const econIn = {
@@ -537,8 +598,10 @@ function validateActions(actions, event, limits) {
   const fail = (msg) => { throw new PluginError('bad_output', msg); };
   if (!Array.isArray(actions)) fail('Некорректный список действий');
   const econCount = actions.filter((a) => ECON_ACTIONS.includes(a?.type)).length;
-  if (actions.length - econCount > limits.maxActions) fail(`Не больше ${limits.maxActions} действий за вызов`);
+  const modCount = actions.filter((a) => MOD_ACTIONS.includes(a?.type)).length;
+  if (actions.length - econCount - modCount > limits.maxActions) fail(`Не больше ${limits.maxActions} действий за вызов`);
   if (econCount > limits.maxEconOps) fail(`Не больше ${limits.maxEconOps} операций с монетами и ачивками за вызов`);
+  if (modCount > limits.maxModOps) fail(`ctx.mod.mute(): не больше ${limits.maxModOps} мута за вызов`);
   const fromId = event?.from?.id ?? null;
   const isTick = event?.type === 'tick';
   // ответить можно только на настоящее сообщение (в onTick его нет)
@@ -560,7 +623,7 @@ function validateActions(actions, event, limits) {
     }
     return r.trim();
   };
-  return actions.map((a) => {
+  const out = actions.map((a) => {
     const opts = a?.opts && typeof a.opts === 'object' ? a.opts : {};
     const text = typeof a?.text === 'string' ? a.text : String(a?.text ?? '');
     switch (a?.type) {
@@ -577,6 +640,18 @@ function validateActions(actions, event, limits) {
         const toUserId = user(a.toUserId, 'ctx.coins.transfer()');
         if (toUserId === fromId) fail('ctx.coins.transfer(): перевод самому себе');
         return { type: 'transfer', toUserId, amount: amount(a, 'ctx.coins.transfer()'), reason: reason(a, 'ctx.coins.transfer()') };
+      }
+      case 'mute': {
+        const fn = 'ctx.mod.mute()';
+        if (!['command', 'callback', 'message'].includes(event?.type) || fromId === null) {
+          fail(`${fn}: только в onCommand, onCallback и onMessage`);
+        }
+        const userId = user(a.userId, fn);
+        if (userId === fromId) fail(`${fn}: нельзя замутить самого себя`);
+        if (!Number.isInteger(a.minutes) || a.minutes < 1 || a.minutes > limits.maxMuteMinutes) {
+          fail(`${fn}: minutes — целое число от 1 до ${limits.maxMuteMinutes}`);
+        }
+        return { type: 'mute', userId, minutes: a.minutes, reason: reason(a, fn) };
       }
       case 'achieve':
         if (typeof a.key !== 'string' || !ACHIEVEMENT_KEY_RE.test(a.key)) fail('ctx.achieve(): некорректный ключ ачивки');
@@ -656,6 +731,18 @@ function validateActions(actions, event, limits) {
         return fail(`Неизвестное действие: ${a?.type}`);
     }
   });
+  // Мут платный: инициатор в том же вызове платит charge ≥ muteMinCharge. Других операций с монетами
+  // (reward/transfer/achieve) в таком вызове нет — если мут не удастся, ядро вернёт списанное целиком.
+  if (modCount) {
+    const charged = out.reduce((s, a) => s + (a.type === 'charge' ? a.amount : 0), 0);
+    if (charged < limits.muteMinCharge) {
+      fail(`mute требует charge ≥ ${limits.muteMinCharge} с инициатора в том же вызове (списано: ${charged}) — вызов отклонён целиком`);
+    }
+    if (out.some((a) => a.type === 'reward' || a.type === 'transfer' || a.type === 'achieve')) {
+      fail('ctx.mod.mute(): в одном вызове с мутом из операций с монетами можно только ctx.coins.charge (без reward/transfer/achieve)');
+    }
+  }
+  return out;
 }
 
 function checkHtmlOrFail(text, fn, fail) {

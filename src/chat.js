@@ -3,6 +3,8 @@
 
 import { displayName, escapeHtml } from './telegram.js';
 import { mskDay, ECON_FAIL_TEXT } from './economy.js';
+import { isAdmin } from './access.js';
+import { liftUserRestrictions } from './permissions.js';
 
 export const PROFILE_LEDGER_GROUP = 5;   // операций в профиле в группе
 export const PROFILE_LEDGER_DM = 15;     // операций в профиле в личке
@@ -212,4 +214,19 @@ export async function handleGive(app, message, cmd) {
   const fromName = names.get(message.from.id) || displayName(message.from);
   const toName = names.get(to.id) || displayName(to);
   return sendHtml(app, message, `💸 ${escapeHtml(fromName)} → ${escapeHtml(toName)}: ${amount} 💰`);
+}
+
+// ---------- /unmute (админ) ----------
+
+/** /unmute ответом на сообщение — админ снимает с человека все активные муты плагинов в этом чате. */
+export async function handleUnmute(app, message) {
+  if (!isAdmin(app, message.from.id)) return sendHtml(app, message, 'Только для админа платформы.');
+  const to = repliedUser(message);
+  if (!to) return sendHtml(app, message, 'Ответь <code>/unmute</code> на сообщение человека.');
+  const r = await liftUserRestrictions(app, message.chat.id, to.id, 'админ: /unmute');
+  if (!r.lifted.length && !r.failed.length) {
+    return sendHtml(app, message, `У ${escapeHtml(displayName(to))} нет активных ограничений от плагинов.`);
+  }
+  if (r.failed.length) return sendHtml(app, message, `⚠️ Не удалось снять: ${escapeHtml(r.failed[0].error)}`);
+  // «🔊 … снова может писать» уже отправлено в чат
 }
